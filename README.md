@@ -77,8 +77,13 @@ python -m keyboard_model.predict --run runs/smoke --device cuda
 
 # Convert to a Q6_K GGUF with llama.cpp's own tools, and check it in llama.cpp.
 python -m keyboard_model.export --run runs/smoke
+
+# Score it on held-out words, and time the GGUF in llama.cpp.
+python -m keyboard_model.evaluate --run runs/smoke --words 1000
 ```
 
 PyTorch runs on AMD GPUs through ROCm. The flake pins a nixpkgs release whose ROCm PyTorch is in the NixOS binary cache, so `nix develop` downloads it (about 6.6 GB) instead of compiling it for hours. Before moving that pin, run `nix build --dry-run .#devShells.x86_64-linux.default` and check that only small wrappers are listed under "will be built".
 
 Training uses bfloat16. On the RX 7900 XTX with PyTorch 2.14, ROCm's memory-efficient attention kernel gives wrong results in float32, so the model leaves that kernel out for float32 on the GPU; `tests/test_model.py` checks this when a GPU is present.
+
+The evaluation scores a run on 1,000 words from its own held-out documents (default). It reports how often the right word is the first suggestion or in the first three, for the next word with no taps; for the whole word tapped at each sloppiness level; and for only the first half of the word tapped. Suggestions are whole words from a small beam search, and matching ignores case because taps carry none. It also times the run's GGUF with `llama-bench` on this machine's CPU, as a 40-token prompt plus a 3-piece word; that compares models, it isn't a phone measurement. llama.cpp is timed with batches of 16 tokens, because from 32 up this build hands short prompts to BLAS, which is about 80 times slower; the phone build needs the same care.
