@@ -6,7 +6,7 @@
 #   neighbour  per emitted tap, aimed at one of the key's neighbours
 #   drop       per letter
 #   double     per letter that was not dropped
-#   swap       per adjacent letter pair
+#   swap       per adjacent pair of different letters
 # A later ticket fits these numbers to the phone's typing log, so they are
 # plain numbers with nothing hard-coded in the simulator.
 
