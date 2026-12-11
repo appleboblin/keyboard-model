@@ -79,9 +79,13 @@ def _build_batch(
     taps: WordTaps | None = None,
     tap_config: TapConfig | None = None,
     layout: Layout | None = None,
+    context_tokens: int | None = None,
+    max_taps: int | None = None,
     device: torch.device | str = "cpu",
 ) -> dict[str, torch.Tensor]:
     context_ids = tokenizer.encode(context.strip())
+    if context_tokens is not None and len(context_ids) > context_tokens:
+        context_ids = context_ids[-context_tokens:]
     input_ids = [tokenizer.bos_id, *context_ids]
     tap_ids: list[list[int]] = []
     tap_weights: list[list[float]] = []
@@ -92,9 +96,10 @@ def _build_batch(
     if taps is not None:
         if tap_config is None or layout is None:
             raise ValueError("tap input needs the tap config and layout")
+        tap_list = taps.taps[:max_taps] if max_taps is not None else taps.taps
         start = len(input_ids)
         letters, weights = blend_taps(
-            taps.taps, layout, tap_config.blend_k, tap_config.blend_temperature
+            tap_list, layout, tap_config.blend_k, tap_config.blend_temperature
         )
         letter_ids = np.asarray(tokenizer.letter_token_ids, dtype=np.int64)
         for index, (row, row_weights) in enumerate(zip(letters, weights)):
@@ -160,10 +165,13 @@ def next_word_candidates(
     tokenizer: TokenizerInfo,
     context: str,
     count: int = 3,
+    context_tokens: int = 32,
     device: torch.device | str = "cpu",
 ) -> list[str]:
     """The most likely first pieces of the next word."""
-    batch = _build_batch(tokenizer, context, device=device)
+    batch = _build_batch(
+        tokenizer, context, context_tokens=context_tokens, device=device
+    )
     logits = _forward_logits(model, batch)
     values, indices = torch.topk(logits, k=min(50, logits.numel()))
     found: list[str] = []
@@ -190,6 +198,8 @@ def greedy_word(
     tap_config: TapConfig | None = None,
     layout: Layout | None = None,
     max_tokens: int = 8,
+    context_tokens: int = 32,
+    max_taps: int = 24,
     device: torch.device | str = "cpu",
 ) -> str:
     """Generate one word, greedily, stopping at the next word's space."""
@@ -199,6 +209,8 @@ def greedy_word(
         taps=taps,
         tap_config=tap_config,
         layout=layout,
+        context_tokens=context_tokens,
+        max_taps=max_taps,
         device=device,
     )
     generated: list[int] = []
@@ -231,6 +243,8 @@ def typo_example(
     word: str,
     level_name: str,
     seed: int,
+    context_tokens: int = 32,
+    max_taps: int = 24,
     device: torch.device | str = "cpu",
 ) -> dict[str, Any]:
     """Simulate one word being typed and let the model read it back."""
@@ -247,6 +261,8 @@ def typo_example(
         taps=taps,
         tap_config=tap_config,
         layout=layout,
+        context_tokens=context_tokens,
+        max_taps=max_taps,
         device=device,
     )
     return {
@@ -276,15 +292,28 @@ def sample(
     tokenizer = load_tokenizer(tokenizer_path)
     tap_config = load_tap_config(manifest["taps"]["config_path"])
     layout = load_layout(manifest["taps"]["layout_path"])
+    resolved = manifest["config"]["resolved"]
+    context_tokens = int(resolved["context_tokens"])
+    max_taps = int(resolved["max_taps"])
 
     next_words = [
         {
             "context": prompt,
             "prediction": greedy_word(
-                model, tokenizer, prompt, device=device
+                model,
+                tokenizer,
+                prompt,
+                context_tokens=context_tokens,
+                max_taps=max_taps,
+                device=device,
             ),
             "candidates": next_word_candidates(
-                model, tokenizer, prompt, count=3, device=device
+                model,
+                tokenizer,
+                prompt,
+                count=3,
+                context_tokens=context_tokens,
+                device=device,
             ),
         }
         for prompt in NEXT_WORD_PROMPTS
@@ -298,6 +327,8 @@ def sample(
             word,
             level,
             seed=seed,
+            context_tokens=context_tokens,
+            max_taps=max_taps,
             device=device,
         )
         for word, level, seed in TYPO_WORDS

@@ -36,7 +36,7 @@ def trained(tmp_path_factory):
     train(
         data_dir,
         tokenizer_dir,
-        vocab_size=256,
+        vocab_size=512,
         sample_bytes=1_000_000,
         seed=1234,
     )
@@ -62,7 +62,7 @@ config = "{ROOT / 'configs' / 'taps.toml'}"
 layout = "{ROOT / 'configs' / 'layouts' / 'qwerty.toml'}"
 
 [model]
-vocab_size = 256
+vocab_size = 512
 hidden_size = 256
 intermediate_size = 512
 num_hidden_layers = 1
@@ -86,7 +86,7 @@ eval_batches = 1
 eval_batch_size = 2
 checkpoint_every = 1
 device = "cpu"
-dtype = "float32"
+dtype = "bfloat16"
 """,
         encoding="utf-8",
     )
@@ -113,6 +113,10 @@ def test_the_tiny_run_finishes_and_writes_a_manifest(trained):
     assert manifest["data"]["words"] > 0
     assert manifest["tokenizer"]["model_sha256"]
     assert manifest["taps"]["settings"]["blend_k"] == 4
+    assert manifest["config"]["raw"]["training"]["dtype"] == "bfloat16"
+    # CPU autocast is off, so the run trained in float32 and says so.
+    assert manifest["config"]["resolved"]["dtype"] == "float32"
+    assert manifest["config"]["resolved"]["dtype_requested"] == "bfloat16"
     assert manifest["git"]["commit"]
     history = manifest["training"]["history"]
     assert any("train_loss" in entry for entry in history)
@@ -138,7 +142,7 @@ def test_export_writes_the_hugging_face_layout(trained):
     )
     config = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
     assert config["architectures"] == ["LlamaForCausalLM"]
-    assert config["vocab_size"] == 256
+    assert config["vocab_size"] == 512
     assert config["hidden_size"] == 256
     assert (hf_dir / "tokenizer.model").is_file()
     taps = json.loads((hf_dir / "taps.json").read_text(encoding="utf-8"))

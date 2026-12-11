@@ -2,7 +2,7 @@ name = "test-mix"
 seed = 1234
 
 [tokenizer]
-vocab_size = 256
+vocab_size = 512
 sample_bytes = 1000000
 
 [[source]]
