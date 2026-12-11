@@ -51,3 +51,16 @@ python -m keyboard_model.tokenizer --data data/open-30
 Each build writes `manifest.json` with every source, its revision, document and character counts, estimated tokens, and the SHA-256 of each shard. The tokenizer writes `tokenizer/tokenizer.model`, `tokenizer/tokenizer.vocab` and `tokenizer/manifest.json`. Everything under `data/` is ignored by git.
 
 A source may be left out when its licence or availability does not match the data note. `configs/open-30.toml` explains why Wikimedia talk pages are left out, and `configs/mix-a-30.toml` explains which mix-A sources the current builds use.
+
+## Simulated taps
+
+The tap simulator turns clean text into phone typing: each letter is scattered around its QWERTY key, and the sloppiness levels add near-miss keys and dropped, doubled or swapped letters. Digits, punctuation and spaces pass through unchanged, and only the 26 letters are tapped. The layout is one data file, `configs/layouts/qwerty.toml`, so a measured layout from the phone can replace it; the levels, their weighted mix and the blend settings are in `configs/taps.toml`. A tap reads back as a blend of the nearest keys, which maps onto the tokenizer's letter pieces.
+
+```sh
+# Twenty sample words at each sloppiness level.
+python -m keyboard_model.taps sample
+
+# Throughput over simulated words, on every core by default.
+python -m keyboard_model.taps benchmark --words 200000
+
+```
