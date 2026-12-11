@@ -1,0 +1,11 @@
+# Data, checkpoints and model files stay out of git; models are published as releases.
+/data/
+/runs/
+/checkpoints/
+*.gguf
+*.pt
+*.safetensors
+*.bin
+# Python
+__pycache__/
+.venv/
