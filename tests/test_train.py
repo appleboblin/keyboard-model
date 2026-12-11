@@ -194,6 +194,14 @@ def test_export_builds_a_q6_k_gguf_llama_cpp_can_load(trained):
     manifest = read_manifest(trained / "manifest.json")
     ids = [manifest["tokenizer"]["typed_start_id"], manifest["tokenizer"]["typed_end_id"]]
     assert tokens.strip().endswith(f"{ids[0]}, {ids[1]}]"), tokens
+    # Byte fallback: text outside the vocabulary must tokenize, not abort.
+    for text in ("hello\nworld", "🇬🇧"):
+        result = subprocess.run(
+            ["llama-tokenize", "-m", str(gguf), "-p", text, "--ids", "--log-disable"],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, (text, result.stderr[-2000:])
+        assert result.stdout.strip().startswith("[")
     assert export["conversion"]["f16"]["bytes"] > 0
     assert len(export["llama_cli_checks"]) == 5
     assert all(check["returncode"] == 0 for check in export["llama_cli_checks"])
