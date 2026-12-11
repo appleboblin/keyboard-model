@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 
-SOURCE_KINDS = {"hf", "hf-json-gz", "hf-oasst", "jsonl"}
-CLEAN_MODES = {"web", "irc", "transcript", "oasst"}
+SOURCE_KINDS = {"hf", "hf-json-gz", "hf-oasst", "jsonl", "url", "github"}
+CLEAN_MODES = {"web", "irc", "transcript", "oasst", "forum"}
+SOURCE_FORMATS = {"lines", "tsv", "topical-chat", "taskmaster", "sgd"}
+COMPRESSIONS = {"auto", "none", "gzip", "bz2"}
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,14 @@ class Source:
     text_field: str = "text"
     files: str = ""
     path: str = ""
+    url: str = ""
+    sha256: str = ""
+    format: str = "lines"
+    compression: str = "auto"
+    min_date: str | None = None
+    licence_contains: str = ""
+    licence_excludes: str = ""
+    max_records_per_file: int | None = None
     min_chars: int | None = None
     max_chars: int | None = None
 
@@ -89,6 +100,16 @@ def load_config(path: str | Path) -> Config:
             text_field=str(item.get("text_field", "text")),
             files=str(item.get("files", "")),
             path=str(item.get("path", "")),
+            url=str(item.get("url", "")),
+            sha256=str(item.get("sha256", "")),
+            format=str(item.get("format", "lines")),
+            compression=str(item.get("compression", "auto")),
+            min_date=(
+                str(item["min_date"]) if item.get("min_date") is not None else None
+            ),
+            licence_contains=str(item.get("licence_contains", "")),
+            licence_excludes=str(item.get("licence_excludes", "")),
+            max_records_per_file=item.get("max_records_per_file"),
             min_chars=item.get("min_chars"),
             max_chars=item.get("max_chars"),
         )
@@ -96,15 +117,31 @@ def load_config(path: str | Path) -> Config:
             raise ValueError(f"{where}: unknown kind {source.kind!r}")
         if source.clean not in CLEAN_MODES:
             raise ValueError(f"{where}: unknown clean mode {source.clean!r}")
+        if source.format not in SOURCE_FORMATS:
+            raise ValueError(f"{where}: unknown format {source.format!r}")
+        if source.compression not in COMPRESSIONS:
+            raise ValueError(f"{where}: unknown compression {source.compression!r}")
         if source.tokens <= 0:
             raise ValueError(f"{where}: tokens must be positive")
         if source.repeat <= 0:
             raise ValueError(f"{where}: repeat must be positive")
-        if source.kind in {"hf", "hf-json-gz", "hf-oasst"}:
+        if source.kind in {"hf", "hf-json-gz", "hf-oasst", "github"}:
             if not source.id or not source.revision:
                 raise ValueError(f"{where}: {source.kind} needs id and revision")
         if source.kind == "hf-json-gz" and not source.files:
             raise ValueError(f"{where}: hf-json-gz needs files")
+        if source.kind == "github" and not source.files:
+            raise ValueError(f"{where}: github needs files")
+        if source.kind == "url" and not source.url:
+            raise ValueError(f"{where}: url needs url")
+        if source.max_records_per_file is not None and source.max_records_per_file <= 0:
+            raise ValueError(f"{where}: max_records_per_file must be positive")
+        if source.sha256 and not re.fullmatch(r"[0-9a-f]{64}", source.sha256):
+            raise ValueError(f"{where}: sha256 must be 64 lowercase hex characters")
+        if source.min_date is not None and not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2})?", source.min_date
+        ):
+            raise ValueError(f"{where}: min_date must look like 2018-05-02")
         if source.kind == "jsonl" and not source.path:
             raise ValueError(f"{where}: jsonl needs path")
         if source.kind == "jsonl" and not Path(source.path).is_absolute():

@@ -1,12 +1,11 @@
 # Mix A, 30% informal text.  Spec: docs/ml/CHAT_DATA.md section 3
-# (appleboblin/zhuyin-keyboard).  Only sources that have an official,
-# streamable Hugging Face dataset with a pinned revision are used.
+# (appleboblin/zhuyin-keyboard).  Sources are pinned to a Hugging Face
+# revision, a GitHub commit, or a file checksum.
 #
-# Topical-Chat, Taskmaster-1, Tatoeba and Common Voice are left out of this
-# build: Topical-Chat has no official HF dataset (only re-uploads),
-# Taskmaster-1's HF copy is a dataset script that fetches unpinned files from
-# GitHub's master branch, and Tatoeba and Common Voice are published outside
-# Hugging Face.  They are not replaced by lookalike datasets.
+# Topical-Chat, Taskmaster-1, Tatoeba and Common Voice are the four sources
+# the first mix-A build left out; they now come from their original releases.
+# Wikimedia talk pages and Stack Exchange are only in the open mix, because
+# their CC BY-SA text needs the GPL-3.0 weights.
 #
 # tokens = output tokens for this source, including repeat.
 # repeat = how many times each sampled document is written.
@@ -29,7 +28,7 @@ split = "train"
 text_field = "text"
 licence = "ODC-By 1.0"
 attribution = "FineWeb-Edu, HuggingFaceFW, https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu"
-tokens = 1050000000
+tokens = 1030000000
 repeat = 1
 clean = "web"
 english = false
@@ -43,7 +42,7 @@ revision = "84f88c986584f11d672befab542fa4d5123f3e8f"
 files = "ubuntu-chat-dolma-*.json.gz"
 licence = "Public Domain (as stated per document by the Common Pile)"
 attribution = "Common Pile v0.1 Ubuntu IRC, https://huggingface.co/datasets/common-pile/ubuntu_irc_filtered"
-tokens = 200000000
+tokens = 190000000
 repeat = 1
 clean = "irc"
 english = true
@@ -57,7 +56,7 @@ revision = "dff8c8a54e98bce64c2e7ce9a8466c144c1cddd6"
 files = "youtube-commons-*.json.gz"
 licence = "CC BY 4.0"
 attribution = "Common Pile v0.1 Creative Commons YouTube, https://huggingface.co/datasets/common-pile/youtube_filtered"
-tokens = 180000000
+tokens = 170000000
 repeat = 1
 clean = "transcript"
 english = true
@@ -92,3 +91,63 @@ repeat = 2
 clean = "oasst"
 english = false
 min_chars = 40
+
+[[source]]
+name = "taskmaster1"
+kind = "github"
+id = "google-research-datasets/Taskmaster"
+revision = "d92cb6af3005f1dc09c39e75e7daf4a04905e00b"
+files = "TM-1-2019/*-dialogs.json"
+format = "taskmaster"
+licence = "CC BY 4.0"
+attribution = "Taskmaster-1, Google Research, https://github.com/google-research-datasets/Taskmaster"
+tokens = 4000000
+repeat = 2
+clean = "oasst"
+english = true
+min_chars = 40
+
+[[source]]
+name = "topical-chat"
+kind = "github"
+id = "alexa/Topical-Chat"
+revision = "7c939229cbcf6f55f6977b341a5a2f2fe982d53f"
+files = "conversations/train.json"
+format = "topical-chat"
+licence = "CDLA-Sharing 1.0"
+attribution = "Topical-Chat, Amazon Alexa, https://github.com/alexa/Topical-Chat"
+tokens = 5000000
+repeat = 2
+clean = "oasst"
+english = true
+min_chars = 40
+
+[[source]]
+name = "tatoeba"
+kind = "url"
+url = "https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2"
+sha256 = "06f0fe7ea94fb93fda0d5d75822890cfd0e7160ae5f535c6b8fea7e2c04db1fd"
+format = "tsv"
+compression = "bz2"
+licence = "CC BY 2.0 FR"
+attribution = "Tatoeba, https://tatoeba.org/en/downloads"
+tokens = 8000000
+repeat = 3
+clean = "web"
+english = false
+min_chars = 10
+
+[[source]]
+name = "common-voice"
+kind = "url"
+url = "https://raw.githubusercontent.com/common-voice/common-voice/515f410c166238975e54b24896b4e03c9f246419/server/data/en/sentence-collector.txt"
+sha256 = "31ac8e200449ebd7aee4a8c6bd16d4dafd076cf11f7c3efe1035f0283712d136"
+format = "lines"
+compression = "none"
+licence = "CC0-1.0"
+attribution = "Common Voice sentence collector, Mozilla, https://github.com/common-voice/common-voice"
+tokens = 3000000
+repeat = 3
+clean = "web"
+english = false
+min_chars = 10

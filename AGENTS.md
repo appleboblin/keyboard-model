@@ -10,7 +10,14 @@ The repo is public. The owner's own text (their Discord data export, the keyboar
 
 ## Licence
 
-Code and the general model are Apache-2.0 (`LICENSE`). Each training dataset and third-party file keeps its own licence, listed in `NOTICE` with its attribution (e.g. FineWeb-Edu is ODC-By). Update `NOTICE` whenever data or third-party code is added.
+The training code is Apache-2.0 (`LICENSE`). The trained model weights are
+GPL-3.0 (`LICENSE-WEIGHTS`), because the open mix uses CC BY-SA 4.0 text.
+Each training dataset and third-party file keeps its own licence, listed in
+`NOTICE` with its attribution (e.g. FineWeb-Edu is ODC-By). Update `NOTICE`
+whenever data or third-party code is added.
+
+When the owner names a dataset or model, use it as asked without a licence
+audit, and warn the owner of its source and any risk.
 
 ## FUTO
 

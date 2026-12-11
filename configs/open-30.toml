@@ -1,0 +1,193 @@
+# Open mix, about 30% informal text (the recommended mix in
+# docs/ml/LICENSING_OPEN.md, appleboblin/zhuyin-keyboard).  The weights are
+# GPL-3.0 because of the ShareAlike sources; the code stays Apache-2.0.
+#
+# Wikimedia talk pages are left out: the Common Pile copy keeps only the
+# latest revision of each page and has no revision date, only the page's
+# creation date.  Without a revision date we cannot tell June 2023 onward
+# (CC BY-SA 4.0) from older text (CC BY-SA 3.0), so their 60M-token share goes
+# back to FineWeb-Edu.
+#
+# Stack Exchange comes from the Common Pile's December 2024 Internet Archive
+# copies, filtered to questions created on or after 2018-05-02 (CC BY-SA 4.0).
+# It is never a fresh Stack Exchange dump.
+#
+# tokens = output tokens for this source, including repeat.
+# repeat = how many times each sampled document is written.
+# The 10% config differs only in these numbers.
+
+name = "open-30"
+seed = 20261211
+
+[tokenizer]
+vocab_size = 16000
+sample_bytes = 100000000
+
+[[source]]
+name = "fineweb-edu"
+kind = "hf"
+id = "HuggingFaceFW/fineweb-edu"
+revision = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9"
+config = "sample-10BT"
+split = "train"
+text_field = "text"
+licence = "ODC-By 1.0"
+attribution = "FineWeb-Edu, HuggingFaceFW, https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu"
+tokens = 1060000000
+repeat = 1
+clean = "web"
+english = false
+min_chars = 200
+
+[[source]]
+name = "ubuntu-irc"
+kind = "hf-json-gz"
+id = "common-pile/ubuntu_irc_filtered"
+revision = "84f88c986584f11d672befab542fa4d5123f3e8f"
+files = "ubuntu-chat-dolma-*.json.gz"
+licence = "Public Domain (as stated per document by the Common Pile)"
+attribution = "Common Pile v0.1 Ubuntu IRC, https://huggingface.co/datasets/common-pile/ubuntu_irc_filtered"
+tokens = 180000000
+repeat = 1
+clean = "irc"
+english = true
+min_chars = 40
+
+[[source]]
+name = "youtube"
+kind = "hf-json-gz"
+id = "common-pile/youtube_filtered"
+revision = "dff8c8a54e98bce64c2e7ce9a8466c144c1cddd6"
+files = "youtube-commons-*.json.gz"
+licence = "CC BY 4.0"
+attribution = "Common Pile v0.1 Creative Commons YouTube, https://huggingface.co/datasets/common-pile/youtube_filtered"
+tokens = 165000000
+repeat = 1
+clean = "transcript"
+english = true
+min_chars = 100
+
+[[source]]
+name = "stackexchange"
+kind = "hf-json-gz"
+id = "common-pile/stackexchange_filtered"
+revision = "c0ac7373830c688a43fc12d1988c4b19ccd884ab"
+files = "stackexchange-dolma-*.json.gz"
+licence = "CC BY-SA 4.0 (documents from 2018-05-02 onward)"
+attribution = "Common Pile v0.1 Stack Exchange, https://huggingface.co/datasets/common-pile/stackexchange_filtered"
+tokens = 15000000
+repeat = 1
+clean = "forum"
+english = true
+min_chars = 100
+min_date = "2018-05-02"
+licence_contains = "by-sa/4.0"
+licence_excludes = "by-sa/3.0"
+# The filtered files are grouped by site; take a slice of each so the sample
+# covers many communities instead of one or two.
+max_records_per_file = 1000
+
+[[source]]
+name = "oasst1"
+kind = "hf-oasst"
+id = "OpenAssistant/oasst1"
+revision = "fdf72ae0827c1cda404aff25b6603abec9e3399b"
+config = "default"
+split = "train"
+licence = "Apache-2.0"
+attribution = "OpenAssistant OASST1, https://huggingface.co/datasets/OpenAssistant/oasst1"
+tokens = 5000000
+repeat = 2
+clean = "oasst"
+english = false
+min_chars = 40
+
+[[source]]
+name = "oasst2"
+kind = "hf-oasst"
+id = "OpenAssistant/oasst2"
+revision = "179dd21fc55192153d94adb0e0ce8f69e222bf75"
+config = "default"
+split = "train"
+licence = "Apache-2.0"
+attribution = "OpenAssistant OASST2, https://huggingface.co/datasets/OpenAssistant/oasst2"
+tokens = 20000000
+repeat = 2
+clean = "oasst"
+english = false
+min_chars = 40
+
+[[source]]
+name = "taskmaster1"
+kind = "github"
+id = "google-research-datasets/Taskmaster"
+revision = "d92cb6af3005f1dc09c39e75e7daf4a04905e00b"
+files = "TM-1-2019/*-dialogs.json"
+format = "taskmaster"
+licence = "CC BY 4.0"
+attribution = "Taskmaster-1, Google Research, https://github.com/google-research-datasets/Taskmaster"
+tokens = 5000000
+repeat = 2
+clean = "oasst"
+english = true
+min_chars = 40
+
+[[source]]
+name = "topical-chat"
+kind = "github"
+id = "alexa/Topical-Chat"
+revision = "7c939229cbcf6f55f6977b341a5a2f2fe982d53f"
+files = "conversations/train.json"
+format = "topical-chat"
+licence = "CDLA-Sharing 1.0"
+attribution = "Topical-Chat, Amazon Alexa, https://github.com/alexa/Topical-Chat"
+tokens = 5000000
+repeat = 2
+clean = "oasst"
+english = true
+min_chars = 40
+
+[[source]]
+name = "sgd"
+kind = "github"
+id = "google-research-datasets/dstc8-schema-guided-dialogue"
+revision = "e852981ae34990f4358979625854259302feaa78"
+files = "train/dialogues_*.json"
+format = "sgd"
+licence = "CC BY-SA 4.0"
+attribution = "Schema-Guided Dialogue (DSTC 8), Google Research, https://github.com/google-research-datasets/dstc8-schema-guided-dialogue"
+tokens = 10000000
+repeat = 2
+clean = "oasst"
+english = true
+min_chars = 40
+
+[[source]]
+name = "tatoeba"
+kind = "url"
+url = "https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2"
+sha256 = "06f0fe7ea94fb93fda0d5d75822890cfd0e7160ae5f535c6b8fea7e2c04db1fd"
+format = "tsv"
+compression = "bz2"
+licence = "CC BY 2.0 FR"
+attribution = "Tatoeba, https://tatoeba.org/en/downloads"
+tokens = 25000000
+repeat = 3
+clean = "web"
+english = false
+min_chars = 10
+
+[[source]]
+name = "common-voice"
+kind = "url"
+url = "https://raw.githubusercontent.com/common-voice/common-voice/515f410c166238975e54b24896b4e03c9f246419/server/data/en/sentence-collector.txt"
+sha256 = "31ac8e200449ebd7aee4a8c6bd16d4dafd076cf11f7c3efe1035f0283712d136"
+format = "lines"
+compression = "none"
+licence = "CC0-1.0"
+attribution = "Common Voice sentence collector, Mozilla, https://github.com/common-voice/common-voice"
+tokens = 5000000
+repeat = 3
+clean = "web"
+english = false
+min_chars = 10

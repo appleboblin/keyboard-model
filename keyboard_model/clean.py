@@ -25,9 +25,15 @@ PLACEHOLDER_RE = re.compile(r"<[A-Z][A-Z0-9_]{2,}>")
 TIMESTAMP_RE = re.compile(r"^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*")
 ACTION_RE = re.compile(r"^\*\s+(\S+)\s+(.*)$")
 ANGLE_NICK_RE = re.compile(r"^<([^>]{1,64})>\s*(.*)$")
-COLON_NICK_RE = re.compile(r"^([A-Za-z0-9_\-\[\]^{}|`\\]{1,64}):\s+(.*)$")
+NICK_PREFIX_RE = re.compile(
+    r"^([A-Za-z0-9_\-\[\]^{}|`\\]{1,64})\s*[,:]\s+(.*)$"
+)
 SPEAKER_LABEL_RE = re.compile(
     r"^\s*(?:USER|ASSISTANT|PROMPTER|HUMAN|BOT|SYSTEM)\s*:\s*", re.IGNORECASE
+)
+USER_MENTION_RE = re.compile(r"(?<![\w@])@[A-Za-z0-9_\-]{2,}")
+SIGNATURE_RE = re.compile(
+    r"(?:\s*(?:--|—|–|~{3,})\s*[A-Za-z][\w .'\-]{0,40})\s*$"
 )
 SYSTEM_RE = re.compile(
     r"^(?:has joined|has left|has quit|has parted|joined|left|quit|parted|"
@@ -50,7 +56,7 @@ STOPWORDS = frozenset(
     """.split()
 )
 
-MIN_CHARS = {"web": 200, "irc": 40, "transcript": 100, "oasst": 40}
+MIN_CHARS = {"web": 200, "irc": 40, "transcript": 100, "oasst": 40, "forum": 100}
 MAX_CHARS = 200_000
 
 
@@ -134,13 +140,13 @@ def clean_irc_lines(text: str) -> list[str]:
         if angle:
             rest = angle.group(2).strip()
         else:
-            colon = COLON_NICK_RE.match(line)
-            if colon and colon.group(1).lower() in speakers:
-                rest = colon.group(2).strip()
+            prefix = NICK_PREFIX_RE.match(line)
+            if prefix and prefix.group(1).lower() in speakers:
+                rest = prefix.group(2).strip()
             else:
                 rest = line
 
-        addressed = COLON_NICK_RE.match(rest)
+        addressed = NICK_PREFIX_RE.match(rest)
         if addressed and addressed.group(1).lower() in speakers:
             rest = addressed.group(2).strip()
 
@@ -183,6 +189,22 @@ def _clean_transcript(text: str) -> str | None:
     return cleaned or None
 
 
+def _clean_forum(text: str) -> str | None:
+    """Clean a Q&A or discussion document: no mentions or signatures."""
+    lines = []
+    for line in text.split("\n"):
+        if PLACEHOLDER_RE.search(line):
+            continue
+        line = _remove_pii(line)
+        line = USER_MENTION_RE.sub("", line)
+        line = SIGNATURE_RE.sub("", line)
+        line = re.sub(r"\s{2,}", " ", line).strip()
+        if line and looks_english(line):
+            lines.append(line)
+    cleaned = "\n".join(_dedupe_lines(lines))
+    return cleaned or None
+
+
 def _clean_oasst(text: str) -> str | None:
     lines = []
     for line in text.split("\n"):
@@ -208,6 +230,8 @@ def clean_document(text: str, source: Source) -> str | None:
         cleaned = _clean_transcript(text)
     elif source.clean == "oasst":
         cleaned = _clean_oasst(text)
+    elif source.clean == "forum":
+        cleaned = _clean_forum(text)
     else:  # pragma: no cover - config validation stops this
         raise ValueError(f"unknown clean mode {source.clean!r}")
 

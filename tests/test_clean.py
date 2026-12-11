@@ -62,6 +62,33 @@ def test_english_heuristic():
     assert not looks_english("Ich bin heute mit dem Fahrrad zur Arbeit gefahren")
 
 
+def test_irc_strips_a_leading_nickname_followed_by_a_comma():
+    lines = clean_irc_lines(
+        "[10:00] <wxl> it's looking like rain today\n"
+        "[10:01] <alice> wxl, it's looking like rain today\n"
+        "[10:02] <bob> well, that is fine with me"
+    )
+    assert "it's looking like rain today" in lines
+    assert "wxl, it's looking like rain today" not in lines
+    # A comma after an ordinary first word must not lose the word.
+    assert any(line.startswith("well, that is fine") for line in lines)
+
+
+def test_forum_cleaning_drops_mentions_and_signatures():
+    source = make_source(clean="forum", min_chars=0)
+    text = (
+        "The setting is under Preferences, thanks @alice for the pointer.\n"
+        "That worked for me too.\n"
+        "-- Bob"
+    )
+    cleaned = clean_document(text, source)
+    assert cleaned is not None
+    assert "@alice" not in cleaned
+    assert "The setting is under Preferences" in cleaned
+    assert "That worked for me too." in cleaned
+    assert "Bob" not in cleaned
+
+
 def test_web_cleaning_removes_urls_and_duplicate_lines():
     source = make_source(clean="web", min_chars=0)
     text = (
