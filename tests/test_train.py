@@ -36,7 +36,7 @@ def trained(tmp_path_factory):
     train(
         data_dir,
         tokenizer_dir,
-        vocab_size=256,
+        vocab_size=512,
         sample_bytes=1_000_000,
         seed=1234,
     )
@@ -62,7 +62,7 @@ config = "{ROOT / 'configs' / 'taps.toml'}"
 layout = "{ROOT / 'configs' / 'layouts' / 'qwerty.toml'}"
 
 [model]
-vocab_size = 256
+vocab_size = 512
 hidden_size = 256
 intermediate_size = 512
 num_hidden_layers = 1
@@ -86,7 +86,7 @@ eval_batches = 1
 eval_batch_size = 2
 checkpoint_every = 1
 device = "cpu"
-dtype = "float32"
+dtype = "bfloat16"
 """,
         encoding="utf-8",
     )
@@ -113,6 +113,10 @@ def test_the_tiny_run_finishes_and_writes_a_manifest(trained):
     assert manifest["data"]["words"] > 0
     assert manifest["tokenizer"]["model_sha256"]
     assert manifest["taps"]["settings"]["blend_k"] == 4
+    assert manifest["config"]["raw"]["training"]["dtype"] == "bfloat16"
+    # CPU autocast is off, so the run trained in float32 and says so.
+    assert manifest["config"]["resolved"]["dtype"] == "float32"
+    assert manifest["config"]["resolved"]["dtype_requested"] == "bfloat16"
     assert manifest["git"]["commit"]
     history = manifest["training"]["history"]
     assert any("train_loss" in entry for entry in history)
@@ -138,7 +142,7 @@ def test_export_writes_the_hugging_face_layout(trained):
     )
     config = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
     assert config["architectures"] == ["LlamaForCausalLM"]
-    assert config["vocab_size"] == 256
+    assert config["vocab_size"] == 512
     assert config["hidden_size"] == 256
     assert (hf_dir / "tokenizer.model").is_file()
     taps = json.loads((hf_dir / "taps.json").read_text(encoding="utf-8"))
@@ -190,6 +194,14 @@ def test_export_builds_a_q6_k_gguf_llama_cpp_can_load(trained):
     manifest = read_manifest(trained / "manifest.json")
     ids = [manifest["tokenizer"]["typed_start_id"], manifest["tokenizer"]["typed_end_id"]]
     assert tokens.strip().endswith(f"{ids[0]}, {ids[1]}]"), tokens
+    # Byte fallback: text outside the vocabulary must tokenize, not abort.
+    for text in ("hello\nworld", "🇬🇧"):
+        result = subprocess.run(
+            ["llama-tokenize", "-m", str(gguf), "-p", text, "--ids", "--log-disable"],
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, (text, result.stderr[-2000:])
+        assert result.stdout.strip().startswith("[")
     assert export["conversion"]["f16"]["bytes"] > 0
     assert len(export["llama_cli_checks"]) == 5
     assert all(check["returncode"] == 0 for check in export["llama_cli_checks"])
