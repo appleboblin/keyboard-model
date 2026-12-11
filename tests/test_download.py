@@ -80,3 +80,31 @@ def test_refuses_to_overwrite_an_existing_output(tmp_path):
     (output / "keep.txt").write_text("existing", encoding="utf-8")
     with pytest.raises(FileExistsError):
         build(load_config(CONFIG), output, scale=1.0)
+
+
+def test_parallel_workers_give_the_same_shards_as_one_core(tmp_path):
+    config = load_config(CONFIG)
+    serial = build(config, tmp_path / "serial", scale=1.0, max_shard_bytes=4096, jobs=1)
+    parallel = build(
+        config, tmp_path / "parallel", scale=1.0, max_shard_bytes=4096, jobs=4
+    )
+
+    assert serial["shards"] == parallel["shards"]
+    assert serial["total"] == parallel["total"]
+    for source_serial, source_parallel in zip(
+        serial["sources"], parallel["sources"]
+    ):
+        for key in (
+            "documents",
+            "unique_documents",
+            "characters",
+            "unique_characters",
+            "estimated_tokens",
+            "unique_estimated_tokens",
+            "shards",
+        ):
+            assert source_serial[key] == source_parallel[key]
+    for shard in serial["shards"]:
+        one = (tmp_path / "serial" / shard["path"]).read_bytes()
+        two = (tmp_path / "parallel" / shard["path"]).read_bytes()
+        assert one == two

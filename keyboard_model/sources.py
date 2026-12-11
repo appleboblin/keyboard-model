@@ -7,11 +7,15 @@ HTTP and stop when the caller stops iterating.
 
 from __future__ import annotations
 
+import bz2
 import fnmatch
 import gzip
+import hashlib
 import json
+import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Iterator
 
 from .config import Source
@@ -21,9 +25,13 @@ from .config import Source
 class RawDocument:
     text: str
     attribution: str | None = None
+    created: str | None = None
+    licence: str | None = None
 
 
-def iter_source(source: Source) -> Iterator[RawDocument]:
+def iter_source(source: Source, cache_dir: Path | None = None) -> Iterator[RawDocument]:
+    if cache_dir is None:
+        cache_dir = Path(tempfile.mkdtemp(prefix="keyboard-model-sources-"))
     if source.kind == "hf":
         yield from _iter_hf(source)
     elif source.kind == "hf-json-gz":
@@ -32,6 +40,10 @@ def iter_source(source: Source) -> Iterator[RawDocument]:
         yield from _iter_oasst(source)
     elif source.kind == "jsonl":
         yield from _iter_jsonl(source)
+    elif source.kind == "url":
+        yield from _iter_url(source, cache_dir)
+    elif source.kind == "github":
+        yield from _iter_github(source, cache_dir)
     else:  # pragma: no cover - config validation catches this
         raise ValueError(f"unknown source kind {source.kind!r}")
 
@@ -62,7 +74,27 @@ def _iter_jsonl(source: Source) -> Iterator[RawDocument]:
             row = json.loads(line)
             text = row.get(source.text_field, "")
             if text:
-                yield RawDocument(str(text), row.get("attribution"))
+                yield RawDocument(
+                    str(text),
+                    row.get("attribution"),
+                    row.get("created") or row.get("date"),
+                    row.get("licence") or row.get("license"),
+                )
+
+
+def document_allowed(source: Source, document: RawDocument) -> bool:
+    """Apply a source's date and licence filters to one raw document."""
+    if source.min_date is not None:
+        created = document.created or ""
+        if created[: len(source.min_date)] < source.min_date:
+            return False
+    if source.licence_contains:
+        if source.licence_contains.lower() not in (document.licence or "").lower():
+            return False
+    if source.licence_excludes:
+        if source.licence_excludes.lower() in (document.licence or "").lower():
+            return False
+    return True
 
 
 def _iter_hf_json_gz(source: Source) -> Iterator[RawDocument]:
@@ -83,7 +115,17 @@ def _iter_hf_json_gz(source: Source) -> Iterator[RawDocument]:
             f"https://huggingface.co/datasets/{source.id}/resolve/"
             f"{source.revision}/{path}"
         )
-        yield from _iter_remote_gzip(url)
+        count = 0
+        for document in _iter_remote_gzip(url):
+            if not document_allowed(source, document):
+                continue
+            yield document
+            count += 1
+            if (
+                source.max_records_per_file is not None
+                and count >= source.max_records_per_file
+            ):
+                break
 
 
 def _iter_remote_gzip(url: str) -> Iterator[RawDocument]:
@@ -109,9 +151,16 @@ def _iter_remote_gzip(url: str) -> Iterator[RawDocument]:
                         if not text:
                             continue
                         metadata = row.get("metadata") or {}
+                        licences = metadata.get("all_licenses")
+                        if licences:
+                            licence = " | ".join(str(item) for item in licences)
+                        else:
+                            licence = metadata.get("license")
                         yield RawDocument(
                             str(text),
                             metadata.get("url"),
+                            row.get("created"),
+                            licence,
                         )
             return
         except (OSError, ValueError, requests.RequestException) as error:
@@ -191,3 +240,189 @@ def _iter_oasst(source: Source) -> Iterator[RawDocument]:
                     continue
                 for child in reversed(next_ids):
                     stack.append((child, path + [child]))
+
+
+def _iter_url(source: Source, cache_dir: Path) -> Iterator[RawDocument]:
+    path = _download(
+        source.url,
+        cache_dir=cache_dir,
+        name=source.name,
+        sha256=source.sha256,
+    )
+    yield from _iter_file(path, source)
+
+
+def _iter_github(source: Source, cache_dir: Path) -> Iterator[RawDocument]:
+    for path in _github_files(source.id, source.revision, source.files):
+        url = f"https://raw.githubusercontent.com/{source.id}/{source.revision}/{path}"
+        local = _download(
+            url,
+            cache_dir=cache_dir,
+            name=f"{source.name}-{path.replace('/', '-')}",
+        )
+        yield from _iter_file(local, source)
+
+
+def _github_files(repository: str, revision: str, pattern: str) -> list[str]:
+    import requests
+
+    url = (
+        f"https://api.github.com/repos/{repository}/git/trees/"
+        f"{revision}?recursive=1"
+    )
+    response = requests.get(
+        url,
+        timeout=(30, 120),
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "keyboard-model/0.1",
+        },
+    )
+    if response.status_code == 403:
+        raise RuntimeError(
+            f"GitHub API refused the file listing for {repository}: "
+            "rate limit; set GITHUB_TOKEN or retry later"
+        )
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("truncated"):
+        raise RuntimeError(
+            f"GitHub API truncated the file listing for {repository}; "
+            "pin a narrower files pattern"
+        )
+    files = sorted(
+        entry["path"]
+        for entry in payload.get("tree", [])
+        if entry.get("type") == "blob"
+        and fnmatch.fnmatch(entry["path"], pattern)
+    )
+    if not files:
+        raise RuntimeError(
+            f"{repository}@{revision}: no files match {pattern!r}"
+        )
+    return files
+
+
+def _download(
+    url: str,
+    *,
+    cache_dir: Path,
+    name: str,
+    sha256: str = "",
+) -> Path:
+    import requests
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    stem = name.replace("/", "-")
+    if sha256:
+        stem = f"{stem}-{sha256[:12]}"
+    suffix = Path(url.split("?", 1)[0]).suffix
+    path = cache_dir / f"{stem}{suffix}"
+    if path.exists():
+        if not sha256 or _sha256_file(path) == sha256:
+            return path
+
+    part = path.with_suffix(path.suffix + ".part")
+    digest = hashlib.sha256()
+    try:
+        with requests.get(
+            url,
+            stream=True,
+            timeout=(30, 600),
+            headers={"User-Agent": "keyboard-model/0.1"},
+        ) as response:
+            response.raise_for_status()
+            with part.open("wb") as handle:
+                for chunk in response.iter_content(1024 * 1024):
+                    if not chunk:
+                        continue
+                    handle.write(chunk)
+                    digest.update(chunk)
+        if sha256 and digest.hexdigest() != sha256:
+            raise RuntimeError(
+                f"{url}: sha256 mismatch (got {digest.hexdigest()}, "
+                f"expected {sha256})"
+            )
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+    return path
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _iter_file(path: Path, source: Source) -> Iterator[RawDocument]:
+    compression = source.compression
+    if compression == "auto":
+        if path.suffix == ".gz":
+            compression = "gzip"
+        elif path.suffix == ".bz2":
+            compression = "bz2"
+        else:
+            compression = "none"
+
+    if compression == "gzip":
+        handle = gzip.open(path, "rt", encoding="utf-8")
+    elif compression == "bz2":
+        handle = bz2.open(path, "rt", encoding="utf-8")
+    else:
+        handle = path.open(encoding="utf-8")
+
+    with handle:
+        if source.format == "lines":
+            for line in handle:
+                text = line.strip()
+                if text:
+                    yield RawDocument(text)
+        elif source.format == "tsv":
+            for line in handle:
+                fields = line.rstrip("\n").split("\t")
+                text = fields[-1].strip()
+                if text:
+                    yield RawDocument(text)
+        else:
+            yield from _iter_json_records(json.load(handle), source.format)
+
+
+def _iter_json_records(data, format: str) -> Iterator[RawDocument]:
+    if format == "topical-chat":
+        conversations = data.values() if isinstance(data, dict) else data
+        for conversation in conversations:
+            if not isinstance(conversation, dict):
+                continue
+            turns = [
+                str(message.get("message", "")).strip()
+                for message in conversation.get("content", [])
+                if isinstance(message, dict)
+            ]
+            text = "\n".join(turn for turn in turns if turn)
+            if text:
+                yield RawDocument(text)
+    elif format == "taskmaster":
+        for conversation in data:
+            turns = [
+                str(utterance.get("text", "")).strip()
+                for utterance in conversation.get("utterances", [])
+                if isinstance(utterance, dict)
+            ]
+            text = "\n".join(turn for turn in turns if turn)
+            if text:
+                yield RawDocument(text)
+    elif format == "sgd":
+        for dialogue in data:
+            turns = [
+                str(turn.get("utterance", "")).strip()
+                for turn in dialogue.get("turns", [])
+                if isinstance(turn, dict)
+            ]
+            text = "\n".join(turn for turn in turns if turn)
+            if text:
+                yield RawDocument(text)
+    else:  # pragma: no cover - config validation catches this
+        raise ValueError(f"unknown JSON format {format!r}")

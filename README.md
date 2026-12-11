@@ -8,13 +8,20 @@ This is a personal project. You're welcome to use it, fork it, and open issues o
 
 ## Licence
 
-The code and the trained model are under the Apache License 2.0 ([LICENSE](LICENSE)). Training data keeps its own licence, listed in `NOTICE` once data is added.
+The training code is under the Apache License 2.0 ([LICENSE](LICENSE)). The
+trained model weights are under GPL-3.0 ([LICENSE-WEIGHTS](LICENSE-WEIGHTS)),
+matching HeliBoard. The open mix uses CC BY-SA 4.0 text, and GPL-3.0 is the
+licence it can be shared under. Training data keeps its own licence, listed in
+`NOTICE`.
 
 ## Building the training text
 
-The data pipeline reads a mix config, streams each source from Hugging Face at a pinned revision, cleans the text, stops at the source's token target, and writes JSONL shards plus a manifest. The tokenizer is trained on a sample of the same mix.
+The data pipeline reads a mix config, streams each source from Hugging Face at a pinned revision or from the project's own release, cleans the text, stops at the source's token target, and writes JSONL shards plus a manifest. Cleaning runs in parallel worker processes by default; `--jobs 1` uses one core. The output is the same either way for a given config, seed and `--scale`. The tokenizer is trained on a sample of the same mix.
 
-The `mix-a-30` and `mix-a-10` configs follow mix A in the [data note](https://github.com/appleboblin/zhuyin-keyboard/pull/40): about 30% and 10% informal text, with the rest FineWeb-Edu.
+The `open-30` and `open-10` configs follow the open mix in
+[`LICENSING_OPEN.md`](https://github.com/appleboblin/zhuyin-keyboard/blob/main/docs/ml/LICENSING_OPEN.md):
+about 30% and 10% informal text, with the rest FineWeb-Edu. The `mix-a-30` and
+`mix-a-10` configs keep mix A as the permissive-only fallback.
 
 ```sh
 nix develop
@@ -22,19 +29,25 @@ python -m pytest
 
 # A tiny build for checking the path end to end.
 python -m keyboard_model.download \
-  --config configs/mix-a-30.toml \
-  --output data/mix-a-30-smoke \
+  --config configs/open-30.toml \
+  --output data/open-30-smoke \
   --scale 0.001
 
 # The full build (about 1.5 billion estimated tokens).
 python -m keyboard_model.download \
-  --config configs/mix-a-30.toml \
-  --output data/mix-a-30
+  --config configs/open-30.toml \
+  --output data/open-30
+
+# The same build on one core, for a checksum comparison.
+python -m keyboard_model.download \
+  --config configs/open-30.toml \
+  --output data/open-30-one-core \
+  --jobs 1
 
 # Train a 16,000-piece SentencePiece tokenizer on a sample of the build.
-python -m keyboard_model.tokenizer --data data/mix-a-30
+python -m keyboard_model.tokenizer --data data/open-30
 ```
 
 Each build writes `manifest.json` with every source, its revision, document and character counts, estimated tokens, and the SHA-256 of each shard. The tokenizer writes `tokenizer/tokenizer.model`, `tokenizer/tokenizer.vocab` and `tokenizer/manifest.json`. Everything under `data/` is ignored by git.
 
-A source may be left out when its licence or availability does not match the data note. `configs/mix-a-30.toml` explains which mix-A sources the current builds use.
+A source may be left out when its licence or availability does not match the data note. `configs/open-30.toml` explains why Wikimedia talk pages are left out, and `configs/mix-a-30.toml` explains which mix-A sources the current builds use.

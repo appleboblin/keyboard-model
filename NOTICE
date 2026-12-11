@@ -1,9 +1,11 @@
 # NOTICE
 
-`keyboard-model` is Apache-2.0 (see `LICENSE`). The training data keeps its
-own licence; this file lists the sources used by the mix configs in
-`configs/`, with the attribution each licence asks for. The revisions below
-are the Hugging Face dataset commits pinned in those configs.
+`keyboard-model` code is Apache-2.0 (see `LICENSE`); the trained model
+weights are GPL-3.0 (see `LICENSE-WEIGHTS`). The training data keeps its own
+licence; this file lists the sources used by the mix configs in `configs/`,
+with the attribution each licence asks for. The revisions below are the
+Hugging Face dataset commits, GitHub commits and file checksums pinned in
+those configs.
 
 ## FineWeb-Edu
 
@@ -39,6 +41,24 @@ are the Hugging Face dataset commits pinned in those configs.
   URL in its `attribution` field.
 - Citation: as for the Common Pile above.
 
+## The Common Pile v0.1: Stack Exchange (filtered, comments from 2018-05-02)
+
+- Source: `common-pile/stackexchange_filtered`, revision
+  `c0ac7373830c688a43fc12d1988c4b19ccd884ab`.
+- Licence: CC BY-SA 4.0 for documents created on or after 2018-05-02, the date
+  Stack Exchange moved from CC BY-SA 3.0. The build keeps only documents whose
+  dates and licence metadata meet both conditions.
+- Attribution: The Common Pile v0.1, Stack Exchange,
+  https://huggingface.co/datasets/common-pile/stackexchange_filtered
+- The Common Pile built this set from community copies uploaded to the Internet
+  Archive in December 2024, not from a fresh Stack Exchange dump. A Common Pile
+  document is a question with its answers and comments; the build uses that
+  document, not a separate comments-only export.
+- The filtered files are grouped by site, so the build takes a bounded slice
+  from every file instead of streaming one file to the target. The full
+  open-30 build draws from 21 communities.
+- Citation: as for the Common Pile above.
+
 ## OpenAssistant OASST1
 
 - Source: `OpenAssistant/oasst1`, revision
@@ -54,3 +74,64 @@ are the Hugging Face dataset commits pinned in those configs.
 - Licence: Apache-2.0.
 - Attribution: OpenAssistant OASST2,
   https://huggingface.co/datasets/OpenAssistant/oasst2
+
+## Taskmaster-1
+
+- Source: `google-research-datasets/Taskmaster`, revision
+  `d92cb6af3005f1dc09c39e75e7daf4a04905e00b`, files
+  `TM-1-2019/*-dialogs.json`.
+- Licence: CC BY 4.0.
+- Attribution: Taskmaster-1, Google Research,
+  https://github.com/google-research-datasets/Taskmaster
+- Only TM-1 is used; the repository does not state a separate licence for
+  TM-2 and TM-3.
+
+## Topical-Chat
+
+- Source: `alexa/Topical-Chat`, revision
+  `7c939229cbcf6f55f6977b341a5a2f2fe982d53f`, file
+  `conversations/train.json`.
+- Licence: CDLA-Sharing 1.0 (`DATALICENSE`).
+- Attribution: Topical-Chat, Amazon Alexa,
+  https://github.com/alexa/Topical-Chat
+- Only the conversation text is used, not the reading sets, which come from
+  Reddit and news sources with their own terms.
+
+## Schema-Guided Dialogue (DSTC 8)
+
+- Source: `google-research-datasets/dstc8-schema-guided-dialogue`, revision
+  `e852981ae34990f4358979625854259302feaa78`, files
+  `train/dialogues_*.json`.
+- Licence: CC BY-SA 4.0 (`LICENSE.txt`).
+- Attribution: Schema-Guided Dialogue (DSTC 8), Google Research,
+  https://github.com/google-research-datasets/dstc8-schema-guided-dialogue
+
+## Tatoeba
+
+- Source: https://downloads.tatoeba.org/exports/per_language/eng/eng_sentences.tsv.bz2,
+  SHA-256 `06f0fe7ea94fb93fda0d5d75822890cfd0e7160ae5f535c6b8fea7e2c04db1fd`.
+- Licence: CC BY 2.0 FR.
+- Attribution: Tatoeba, https://tatoeba.org/en/downloads
+- Only the English sentence export is used. Tatoeba also publishes a separate
+  CC0 export for some sentences; this build uses the CC BY export.
+
+## Common Voice sentence collector
+
+- Source:
+  `common-voice/common-voice`, revision
+  `515f410c166238975e54b24896b4e03c9f246419`, file
+  `server/data/en/sentence-collector.txt`, SHA-256
+  `31ac8e200449ebd7aee4a8c6bd16d4dafd076cf11f7c3efe1035f0283712d136`.
+- Licence: CC0 1.0 (`server/data/en/LICENSE`).
+- Attribution: Common Voice sentence collector, Mozilla,
+  https://github.com/common-voice/common-voice
+- Only the volunteer sentence collector is used, not the Wikipedia sentence
+  files in the same folder, which keep their own licence.
+
+## Not used: The Common Pile v0.1 Wikimedia talk pages
+
+The open mix leaves out Wikimedia talk pages. The Common Pile copy keeps only
+the latest revision of each page; its `created` field is the page's creation
+date, not the revision date. Without a revision date the build cannot separate
+June 2023 onward (CC BY-SA 4.0) from older text (CC BY-SA 3.0), so the source
+is not used and its share goes back to FineWeb-Edu.
