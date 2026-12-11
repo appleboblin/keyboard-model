@@ -1,0 +1,58 @@
+# Training the small keyboard model, issue #8.
+#
+# The model is the ~30 MB-class Llama: 8 layers, width 512, 8 heads, a
+# 1024-wide feed-forward and the 16,000-piece tokenizer from #3.  Each batch
+# mixes next-word examples with typed-word examples at data.typed_share; a
+# typed word may stop after any number of taps (option 2 in the issue).
+#
+# The smoke run uses the --scale 0.001 build and stops after ten minutes.
+
+name = "smoke"
+seed = 20261211
+
+[data]
+path = "data/mix-a-30-scale-0.001"
+tokenizer = "data/mix-a-30/tokenizer"
+typed_share = 0.8
+context_tokens = 32
+max_taps = 24
+max_target_tokens = 12
+val_fraction = 0.05
+
+[taps]
+# The blend temperature and the level weights live here, so the comparison
+# runs can vary them without touching the training code.
+config = "configs/taps.toml"
+layout = "configs/layouts/qwerty.toml"
+
+[model]
+vocab_size = 16000
+hidden_size = 512
+intermediate_size = 1024
+num_hidden_layers = 8
+num_attention_heads = 8
+num_key_value_heads = 8
+max_position_embeddings = 2048
+rms_norm_eps = 0.00001
+rope_theta = 10000.0
+initializer_range = 0.02
+pad_token_id = 0
+bos_token_id = 1
+eos_token_id = 2
+tie_word_embeddings = false
+
+[training]
+batch_size = 128
+learning_rate = 0.001
+min_learning_rate = 0.0001
+weight_decay = 0.1
+warmup_steps = 100
+grad_clip = 1.0
+minutes = 10
+log_every = 25
+eval_every = 250
+eval_batches = 4
+eval_batch_size = 32
+checkpoint_every = 1000
+device = "auto"
+dtype = "bfloat16"

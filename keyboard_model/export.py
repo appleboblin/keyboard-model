@@ -1,0 +1,366 @@
+"""Export a trained run to a Hugging Face directory and a Q6_K GGUF file.
+
+llama.cpp's own ``convert_hf_to_gguf.py`` reads the Hugging Face layout and
+``llama-quantize`` makes the Q6_K file.  Both come from the llama.cpp pinned in
+the dev shell.  The final check loads the GGUF with ``llama-cli`` and prints a
+next word for five prompts.
+
+    python -m keyboard_model.export --run runs/smoke
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import torch
+from safetensors.torch import save_file
+
+from .data import load_tokenizer
+from .manifest import sha256_file, write_manifest
+from .model import ModelConfig
+from .predict import NEXT_WORD_PROMPTS, sample
+
+
+def _write_json(path: Path, data: Any) -> None:
+    path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def write_hf_directory(
+    run_dir: Path,
+    payload: dict[str, Any],
+    tokenizer_path: Path,
+    taps_settings: dict[str, Any],
+) -> Path:
+    """Write the Hugging Face files llama.cpp's converter expects."""
+    hf_dir = run_dir / "hf"
+    if hf_dir.exists() and any(hf_dir.iterdir()):
+        raise FileExistsError(f"{hf_dir} is not empty")
+    hf_dir.mkdir(parents=True, exist_ok=True)
+
+    config = ModelConfig(**payload["model_config"])
+    hf_config = config.to_hf_dict()
+    hf_config["torch_dtype"] = "float16"
+    _write_json(hf_dir / "config.json", hf_config)
+
+    state = {
+        name: tensor.to(torch.float16)
+        for name, tensor in payload["model"].items()
+    }
+    save_file(state, str(hf_dir / "model.safetensors"), metadata={"format": "pt"})
+
+    model_path = tokenizer_path / "tokenizer.model"
+    if not model_path.is_file():
+        model_path = tokenizer_path
+    shutil.copyfile(model_path, hf_dir / "tokenizer.model")
+    _write_json(
+        hf_dir / "tokenizer_config.json",
+        {
+            "tokenizer_class": "LlamaTokenizer",
+            "add_bos_token": True,
+            "add_eos_token": False,
+            "model_max_length": config.max_position_embeddings,
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "pad_token": "<unk>",
+        },
+    )
+    _write_json(
+        hf_dir / "special_tokens_map.json",
+        {
+            "bos_token": "<s>",
+            "eos_token": "</s>",
+            "pad_token": "<unk>",
+        },
+    )
+    _write_json(
+        hf_dir / "taps.json",
+        {
+            "schema": 1,
+            "typed_start_id": payload["tokenizer"]["typed_start_id"],
+            "typed_end_id": payload["tokenizer"]["typed_end_id"],
+            "letter_token_ids": payload["tokenizer"]["letter_token_ids"],
+            "blend_k": taps_settings.get("blend_k"),
+            "blend_temperature": taps_settings.get("blend_temperature"),
+            "note": (
+                "A tap is the weighted sum of the embedding rows for its "
+                "nearest k letters, using the bare (not word-initial) pieces."
+            ),
+        },
+    )
+    return hf_dir
+
+
+def _run(command: list[str], env: dict[str, str] | None = None) -> dict[str, Any]:
+    completed = subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    return {
+        "command": " ".join(command),
+        "returncode": completed.returncode,
+        "stdout": completed.stdout,
+        "stderr": completed.stderr,
+    }
+
+
+def convert_gguf(
+    hf_dir: Path,
+    output_dir: Path,
+    quantization: str = "Q6_K",
+    llama_cpp_src: Path | None = None,
+) -> dict[str, Any]:
+    """Convert to f16 GGUF and quantise it with llama.cpp's own tools."""
+    source = llama_cpp_src or (
+        Path(os.environ["LLAMA_CPP_SRC"]) if os.environ.get("LLAMA_CPP_SRC") else None
+    )
+    if source is None or not (source / "convert_hf_to_gguf.py").is_file():
+        raise RuntimeError(
+            "LLAMA_CPP_SRC is not set to a llama.cpp source tree; run inside "
+            "`nix develop` or pass --llama-cpp-src"
+        )
+    quantize = shutil.which("llama-quantize")
+    if quantize is None:
+        raise RuntimeError("llama-quantize is not on PATH; run inside `nix develop`")
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    f16_path = output_dir / "model-f16.gguf"
+    target = output_dir / f"model-{quantization.lower()}.gguf"
+    converter = _run(
+        [
+            sys.executable,
+            str(source / "convert_hf_to_gguf.py"),
+            str(hf_dir),
+            "--outfile",
+            str(f16_path),
+            "--outtype",
+            "f16",
+        ]
+    )
+    if converter["returncode"] != 0:
+        raise RuntimeError(
+            "convert_hf_to_gguf.py failed:\n" + converter["stderr"][-4000:]
+        )
+    quantized = _run([quantize, str(f16_path), str(target), quantization])
+    if quantized["returncode"] != 0:
+        raise RuntimeError(
+            "llama-quantize failed:\n" + quantized["stderr"][-4000:]
+        )
+    return {
+        "converter": converter,
+        "quantizer": quantized,
+        "f16": {
+            "path": str(f16_path),
+            "bytes": f16_path.stat().st_size,
+            "sha256": sha256_file(f16_path),
+        },
+        "gguf": {
+            "path": str(target),
+            "bytes": target.stat().st_size,
+            "sha256": sha256_file(target),
+            "quantization": quantization,
+        },
+    }
+
+
+def check_with_llama_cli(path: Path, prompts: tuple[str, ...]) -> list[dict[str, Any]]:
+    """Run llama.cpp's completion tool for each prompt and keep the text.
+
+    In this llama.cpp build ``llama-cli`` is the chat tool and needs a chat
+    template, which a base model does not have; ``llama-completion`` is the
+    same build's plain completion tool.  If only ``llama-cli`` is installed,
+    use it with a plain Llama 2 template so the load check still runs.
+    """
+    completion = shutil.which("llama-completion")
+    chat = shutil.which("llama-cli")
+    tool = completion or chat
+    if tool is None:
+        raise RuntimeError("llama.cpp tools are not on PATH; run inside `nix develop`")
+    results = []
+    for prompt in prompts:
+        command = [
+            tool,
+            "-m",
+            str(path),
+            "-p",
+            prompt,
+            "-n",
+            "8",
+            "--temp",
+            "0",
+            "--top-k",
+            "1",
+            "--no-display-prompt",
+        ]
+        if completion is None:
+            command.extend(["--chat-template", "llama2", "-st"])
+        result = _run(command)
+        if result["returncode"] != 0:
+            raise RuntimeError(
+                f"{Path(tool).name} failed for {prompt!r}:\n{result['stderr'][-4000:]}"
+            )
+        text = result["stdout"].strip()
+        results.append(
+            {
+                "prompt": prompt,
+                "tool": Path(tool).name,
+                "output": text,
+                "returncode": result["returncode"],
+            }
+        )
+    return results
+
+
+def check_chat_load(path: Path, prompt: str) -> dict[str, Any] | None:
+    """Also load the GGUF with llama-cli, the chat tool in this build.
+
+    ``llama-cli`` needs a chat template even for a base model; the Llama 2
+    template is the simplest one this build accepts.  This is a load check,
+    not the next-word check (that is ``llama-completion`` above).
+    """
+    cli = shutil.which("llama-cli")
+    if cli is None:
+        return None
+    result = _run(
+        [
+            cli,
+            "-m",
+            str(path),
+            "-p",
+            prompt,
+            "-n",
+            "4",
+            "--temp",
+            "0",
+            "--top-k",
+            "1",
+            "--no-display-prompt",
+            "--chat-template",
+            "llama2",
+            "-st",
+        ]
+    )
+    return {
+        "tool": "llama-cli",
+        "chat_template": "llama2",
+        "command": result["command"],
+        "returncode": result["returncode"],
+        "stdout": result["stdout"],
+        "stderr_tail": result["stderr"][-1000:],
+    }
+
+
+def run_export(
+    run_dir: Path,
+    checkpoint: Path | None = None,
+    quantization: str = "Q6_K",
+    llama_cpp_src: Path | None = None,
+    skip_check: bool = False,
+    output_dir: Path | None = None,
+) -> dict[str, Any]:
+    run_dir = run_dir.resolve()
+    output_dir = (output_dir or run_dir).resolve()
+    manifest_path = run_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if checkpoint is None:
+        checkpoint = (
+            run_dir / "final.pt" if (run_dir / "final.pt").is_file() else run_dir / "latest.pt"
+        )
+    if not checkpoint.is_file():
+        raise FileNotFoundError(f"no checkpoint at {checkpoint}")
+
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    tokenizer = load_tokenizer(manifest["tokenizer"]["path"])
+    if payload["tokenizer"]["model_sha256"] != tokenizer.model_sha256:
+        raise RuntimeError("the checkpoint and the tokenizer do not match")
+
+    hf_dir = write_hf_directory(
+        output_dir,
+        payload,
+        Path(manifest["tokenizer"]["path"]),
+        manifest["taps"]["settings"],
+    )
+    conversion = convert_gguf(
+        hf_dir, output_dir / "gguf", quantization, llama_cpp_src
+    )
+    checks: list[dict[str, Any]] = []
+    chat_load: dict[str, Any] | None = None
+    if not skip_check:
+        checks = check_with_llama_cli(
+            Path(conversion["gguf"]["path"]), NEXT_WORD_PROMPTS
+        )
+        chat_load = check_chat_load(
+            Path(conversion["gguf"]["path"]), "The weather is really"
+        )
+
+    samples = sample(run_dir, checkpoint=checkpoint, device="cpu")
+    samples_path = output_dir / "samples.json"
+    samples_path.write_text(
+        json.dumps(samples, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+    manifest["export"] = {
+        "checkpoint": str(checkpoint),
+        "hf_dir": str(hf_dir),
+        "output_dir": str(output_dir),
+        "quantization": quantization,
+        "conversion": conversion,
+        "llama_cli_checks": checks,
+        "llama_cli_load": chat_load,
+        "samples": str(samples_path),
+    }
+    write_manifest(manifest_path, manifest)
+    return manifest["export"]
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run", required=True, type=Path)
+    parser.add_argument("--checkpoint", type=Path, default=None)
+    parser.add_argument("--quantization", default="Q6_K")
+    parser.add_argument("--llama-cpp-src", type=Path, default=None)
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="directory for hf/, gguf/ and samples.json (default: the run)",
+    )
+    parser.add_argument("--skip-check", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    export = run_export(
+        args.run,
+        checkpoint=args.checkpoint,
+        quantization=args.quantization,
+        llama_cpp_src=args.llama_cpp_src,
+        skip_check=args.skip_check,
+        output_dir=args.output,
+    )
+    print(
+        f"GGUF {export['conversion']['gguf']['path']} "
+        f"({export['conversion']['gguf']['bytes'] / 1_000_000:.2f} MB, "
+        f"{export['conversion']['gguf']['quantization']})"
+    )
+    for check in export["llama_cli_checks"]:
+        print(f"  {check['prompt']!r} -> {check['output']!r}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
