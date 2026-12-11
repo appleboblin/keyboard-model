@@ -116,7 +116,7 @@ def load_run_config(path: str | Path) -> RunConfig:
         seed=seed,
         data_path=resolved(str(data_cfg.get("path", "data/mix-a-30-scale-0.001"))),
         tokenizer_path=resolved(
-            str(data_cfg.get("tokenizer", "data/mix-a-30/tokenizer"))
+            str(data_cfg.get("tokenizer", "data/open-30/tokenizer"))
         ),
         tap_config_path=resolved(str(taps_cfg.get("config", "configs/taps.toml"))),
         layout_path=resolved(
@@ -505,6 +505,13 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         torch.cuda.manual_seed_all(config.seed)
         torch.cuda.reset_peak_memory_stats()
     torch.set_float32_matmul_precision("high")
+    # CPU autocast is disabled below, so a CPU run trains in float32 whatever
+    # the config asks for; the manifest records the dtype actually used.
+    effective_dtype = (
+        "bfloat16"
+        if device.type == "cuda" and config.dtype == "bfloat16"
+        else "float32"
+    )
 
     model = KeyboardModel(config.model).to(device)
     model.train()
@@ -553,7 +560,8 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 "warmup_steps": config.warmup_steps,
                 "minutes": config.minutes,
                 "max_steps": config.max_steps,
-                "dtype": config.dtype,
+                "dtype": effective_dtype,
+                "dtype_requested": config.dtype,
             },
         },
         "data": examples.stats,

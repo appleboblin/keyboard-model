@@ -1,11 +1,14 @@
 """Train the SentencePiece tokenizer on a sample of a built mix.
 
-    python -m keyboard_model.tokenizer --data data/mix-a-30
+    python -m keyboard_model.tokenizer --data data/open-30
 
 The model and vocabulary are written next to the build (``tokenizer/`` by
 default), with a manifest.  The trainer appends a tiny letter drill so that
 every lowercase letter exists both as a bare piece and as a word-initial
-(``▁a``) piece; taps are fed in as blends of those letter pieces.
+(``▁a``) piece; taps are fed in as blends of those letter pieces.  Byte
+fallback is on by default, so any character outside the vocabulary (a newline
+in the context, or an emoji) is spelled as byte pieces instead of crashing
+llama.cpp.
 """
 
 from __future__ import annotations
@@ -54,6 +57,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--model-type",
         choices=("bpe", "unigram"),
         default="bpe",
+    )
+    parser.add_argument(
+        "--byte-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="spell characters outside the vocabulary as byte pieces (default: on)",
     )
     return parser.parse_args(argv)
 
@@ -125,7 +134,35 @@ def sample_corpus(
     return written, documents
 
 
-def _check_pieces(processor: Any) -> dict[str, list[str]]:
+def _piece_counts(processor: Any) -> dict[str, int]:
+    """Count the pieces this repo's training format depends on."""
+    pieces = [
+        processor.id_to_piece(token_id)
+        for token_id in range(processor.get_piece_size())
+    ]
+    letters = set(string.ascii_lowercase + string.ascii_uppercase)
+    return {
+        "bytes": sum(
+            1
+            for piece in pieces
+            if len(piece) == 6
+            and piece.startswith("<0x")
+            and piece.endswith(">")
+            and all(char in string.hexdigits for char in piece[3:5])
+        ),
+        "letters_bare": sum(1 for piece in pieces if len(piece) == 1 and piece in letters),
+        "letters_word_initial": sum(
+            1
+            for piece in pieces
+            if len(piece) == 2
+            and piece[0] == "▁"
+            and piece[1] in string.ascii_lowercase
+        ),
+        "reserved": sum(1 for piece in pieces if piece in SPECIAL_TOKENS),
+    }
+
+
+def _check_pieces(processor: Any, byte_fallback: bool) -> dict[str, list[str]]:
     missing_letters = []
     for letter in string.ascii_lowercase:
         for piece in (letter, "▁" + letter):
@@ -144,10 +181,19 @@ def _check_pieces(processor: Any) -> dict[str, list[str]]:
         if processor.piece_to_id(token) == processor.unk_id()
     ]
 
+    missing_bytes = []
+    if byte_fallback:
+        missing_bytes = [
+            f"<0x{value:02X}>"
+            for value in range(256)
+            if processor.piece_to_id(f"<0x{value:02X}>") == processor.unk_id()
+        ]
+
     return {
         "missing_letters": missing_letters,
         "missing_characters": missing_chars,
         "missing_special_tokens": missing_specials,
+        "missing_byte_pieces": missing_bytes,
     }
 
 
@@ -158,6 +204,7 @@ def train(
     sample_bytes: int | None = None,
     seed: int | None = None,
     model_type: str = "bpe",
+    byte_fallback: bool = True,
 ) -> dict[str, Any]:
     import sentencepiece as spm
 
@@ -203,7 +250,7 @@ def train(
             normalization_rule_name="identity",
             remove_extra_whitespaces=False,
             split_digits=False,
-            byte_fallback=False,
+            byte_fallback=byte_fallback,
             minloglevel=2,
         )
     finally:
@@ -212,7 +259,7 @@ def train(
     model_path = output / "tokenizer.model"
     vocab_path = output / "tokenizer.vocab"
     processor = spm.SentencePieceProcessor(model_file=str(model_path))
-    checks = _check_pieces(processor)
+    checks = _check_pieces(processor, byte_fallback)
     if any(checks.values()):
         raise RuntimeError(f"tokenizer is missing required pieces: {checks}")
 
@@ -223,6 +270,15 @@ def train(
             f"sample sentence does not round-trip: {round_trip!r} != {sentence!r}"
         )
 
+    fallback = "hello\nworld 🇬🇧"
+    fallback_round_trip = processor.decode(processor.encode(fallback))
+    if byte_fallback and fallback_round_trip != fallback:
+        raise RuntimeError(
+            "a character outside the vocabulary does not round-trip through "
+            f"byte fallback: {fallback_round_trip!r} != {fallback!r}"
+        )
+
+    piece_counts = _piece_counts(processor)
     tokenizer_manifest = {
         "schema": 1,
         "built_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -233,8 +289,10 @@ def train(
         },
         "seed": seed,
         "model_type": model_type,
+        "byte_fallback": byte_fallback,
         "vocab_size_requested": vocab_size,
         "piece_count": processor.get_piece_size(),
+        "piece_counts": piece_counts,
         "sample_bytes": written,
         "sample_documents": documents,
         "drill_lines": len(_drill_lines()),
@@ -245,6 +303,8 @@ def train(
             "digits_and_punctuation": True,
             "special_tokens_single_piece": True,
             "sample_round_trip": True,
+            "byte_fallback_pieces": byte_fallback,
+            "fallback_round_trip": byte_fallback,
         },
         "model_sha256": sha256_file(model_path),
         "vocab_sha256": sha256_file(vocab_path),
@@ -262,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
         sample_bytes=args.sample_bytes,
         seed=args.seed,
         model_type=args.model_type,
+        byte_fallback=args.byte_fallback,
     )
     print(
         f"{manifest['piece_count']:,} pieces from "

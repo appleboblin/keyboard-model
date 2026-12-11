@@ -1,9 +1,10 @@
 # Training the small keyboard model, issue #8.
 #
 # The model is the ~30 MB-class Llama: 8 layers, width 512, 8 heads, a
-# 1024-wide feed-forward and the 16,000-piece tokenizer from #3.  Each batch
-# mixes next-word examples with typed-word examples at data.typed_share; a
-# typed word may stop after any number of taps (option 2 in the issue).
+# 1024-wide feed-forward and the 16,000-piece open-mix tokenizer from #10,
+# which spells unknown characters as byte pieces.  Each batch mixes next-word
+# examples with typed-word examples at data.typed_share; a typed word may stop
+# after any number of taps (option 2 in the issue).
 #
 # The smoke run uses the --scale 0.001 build and stops after ten minutes.
 
@@ -12,7 +13,7 @@ seed = 20261211
 
 [data]
 path = "data/open-30-scale-0.001"
-tokenizer = "data/mix-a-30/tokenizer"
+tokenizer = "data/open-30/tokenizer"
 typed_share = 0.8
 context_tokens = 32
 max_taps = 24

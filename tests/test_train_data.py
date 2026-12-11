@@ -38,7 +38,7 @@ def built(tmp_path_factory):
     train(
         data_dir,
         tokenizer_dir,
-        vocab_size=256,
+        vocab_size=512,
         sample_bytes=1_000_000,
         seed=1234,
     )
