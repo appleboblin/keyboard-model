@@ -32,9 +32,11 @@ import numpy as np
 import torch
 
 from .data import IGNORE_INDEX, TokenizerInfo, TrainingExample, blend_taps, build_examples, load_tokenizer
+from .manifest import sha256_file
 from .model import KeyboardModel
 from .predict import load_model
 from .taps import Layout, TapConfig, load_layout, load_tap_config, simulate_word
+from .tokenizer import SPECIAL_TOKENS
 from .train import collate, to_device
 
 
@@ -80,13 +82,18 @@ class WordSearch:
         tokenizer: TokenizerInfo,
         device: torch.device,
         beam: int = 4,
-        max_tokens: int = 8,
+        max_word_tokens: int = 12,
+        bfloat16: bool | None = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
         self.device = device
         self.beam = beam
-        self.max_tokens = max_tokens
+        # One more step than the longest word, for the end token.
+        self.max_tokens = max_word_tokens + 1
+        # Score in the precision the run trained in: bf16 on the GPU unless
+        # the run asked for float32.
+        self.bfloat16 = device.type == "cuda" if bfloat16 is None else bfloat16 and device.type == "cuda"
         vocab = model.config.vocab_size
         processor = tokenizer.processor
         special = {
@@ -102,6 +109,8 @@ class WordSearch:
             if token_id in special or processor.is_control(token_id) or processor.is_unknown(token_id):
                 continue
             piece = processor.id_to_piece(token_id)
+            if piece in SPECIAL_TOKENS:
+                continue  # reserved pieces such as <swipe> are never part of a word
             if piece.startswith("▁"):
                 if len(piece) > 1:
                     starts[token_id] = True
@@ -124,7 +133,7 @@ class WordSearch:
             for prompt, word in zip(prompts, words)
         ]
         batch = to_device(collate(items, self.tokenizer.pad_id), self.device)
-        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.device.type == "cuda"):
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.bfloat16):
             logits, _ = self.model(
                 batch["input_ids"],
                 tap_ids=batch["tap_ids"],
@@ -140,7 +149,9 @@ class WordSearch:
         """The ``top`` most likely whole words after each prompt."""
         # Live hypotheses: (example index, pieces so far, log probability).
         live: list[tuple[int, list[int], float]] = [(i, [], 0.0) for i in range(len(prompts))]
-        finished: list[list[tuple[float, list[int]]]] = [[] for _ in prompts]
+        # Finished words by their text, keeping the best score: two spellings
+        # of one word (▁the, or ▁t h e) are one suggestion.
+        finished: list[dict[str, float]] = [{} for _ in prompts]
         for step in range(self.max_tokens):
             if not live:
                 break
@@ -154,34 +165,28 @@ class WordSearch:
                     if value == float("-inf"):
                         continue
                     if token_id == self.tokenizer.eos_id:
-                        finished[example].append((score + value, word))
+                        text = self.tokenizer.decode(word).strip()
+                        if text:
+                            done = finished[example]
+                            done[text] = max(done.get(text, float("-inf")), score + value)
                     else:
                         grown.setdefault(example, []).append((score + value, word + [token_id]))
             live = []
             for example, options in grown.items():
                 options.sort(key=lambda option: option[0], reverse=True)
-                best_done = max((s for s, _ in finished[example]), default=float("-inf"))
-                done_enough = len(finished[example]) >= top
+                scores = sorted(finished[example].values(), reverse=True)
+                best_done = scores[0] if scores else float("-inf")
                 for score, word in options[: self.beam]:
                     # A live word can only lose probability, so once enough
-                    # words are finished and better, stop growing it.
-                    if done_enough and score < sorted(s for s, _ in finished[example])[-top]:
+                    # distinct words are finished and better, stop growing it.
+                    if len(scores) >= top and score < scores[top - 1]:
                         continue
                     if score < best_done - 20:
                         continue
                     live.append((example, word, score))
-        result = []
-        for options in finished:
-            options.sort(key=lambda option: option[0], reverse=True)
-            seen: list[str] = []
-            for _, word in options:
-                text = self.tokenizer.decode(word).strip()
-                if text and text not in seen:
-                    seen.append(text)
-                if len(seen) >= top:
-                    break
-            result.append(seen)
-        return result
+        return [
+            sorted(done, key=done.__getitem__, reverse=True)[:top] for done in finished
+        ]
 
 
 def _rates(guesses: Sequence[Sequence[str]], targets: Sequence[str]) -> dict[str, float]:
@@ -202,9 +207,13 @@ def evaluate_checkpoint(
     seed: int = 0,
     batch: int = 64,
     show: int = 5,
+    max_word_tokens: int = 12,
+    bfloat16: bool | None = None,
 ) -> dict[str, Any]:
     """Score next word, typo fix per level and half-word completion."""
-    search = WordSearch(model, tokenizer, device)
+    if len(examples.val_next_pool) == 0:
+        raise ValueError("the run has no held-out words to score (val_fraction is 0?)")
+    search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
     rng = random.Random(seed)
     pool = [int(w) for w in examples.val_next_pool]
     rng.shuffle(pool)
@@ -291,11 +300,29 @@ class LoadedRun:
     layout: Layout
     tap_config: TapConfig
     checkpoint: Path
+    max_word_tokens: int = 12
+    bfloat16: bool = True
+
+
+def _check_files_unchanged(manifest: dict[str, Any]) -> None:
+    """The split and the taps are rebuilt from files on disk; if any changed
+    since training, the held-out words or the taps would silently differ."""
+    resolved = manifest["config"]["resolved"]
+    recorded = {
+        "tokenizer": (Path(resolved["tokenizer_path"]) / "tokenizer.model", manifest["tokenizer"]["model_sha256"]),
+        "tap config": (Path(resolved["tap_config_path"]), manifest["taps"]["config_sha256"]),
+        "layout": (Path(resolved["layout_path"]), manifest["taps"]["layout_sha256"]),
+        "data": (Path(resolved["data_path"]) / "manifest.json", manifest["data"]["data"]["manifest_sha256"]),
+    }
+    changed = [name for name, (path, sha) in recorded.items() if sha256_file(path) != sha]
+    if changed:
+        raise RuntimeError(f"changed since the run trained: {', '.join(changed)}")
 
 
 def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> LoadedRun:
     """A checkpoint with the tokenizer, taps and held-out split it trained with."""
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+    _check_files_unchanged(manifest)
     checkpoint = checkpoint or run / "final.pt"
     model, _ = load_model(checkpoint, device)
     resolved = manifest["config"]["resolved"]
@@ -315,7 +342,11 @@ def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> 
         max_target_tokens=int(resolved["max_target_tokens"]),
         val_fraction=float(resolved["val_fraction"]),
     )
-    return LoadedRun(model, tokenizer, examples, layout, tap_config, checkpoint)
+    return LoadedRun(
+        model, tokenizer, examples, layout, tap_config, checkpoint,
+        max_word_tokens=int(resolved["max_target_tokens"]),
+        bfloat16=resolved.get("dtype", "bfloat16") == "bfloat16",
+    )
 
 
 def llama_speed(gguf: Path, threads: int = 4) -> dict[str, Any]:
@@ -353,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
     report = evaluate_checkpoint(
         loaded.model, loaded.tokenizer, loaded.examples, loaded.layout, loaded.tap_config,
         torch.device(args.device), args.words, args.seed,
+        max_word_tokens=loaded.max_word_tokens, bfloat16=loaded.bfloat16,
     )
     report["checkpoint"] = str(loaded.checkpoint)
     gguf = args.gguf or next(iter(sorted((args.run / "gguf").glob("model-q*.gguf"))), None)
