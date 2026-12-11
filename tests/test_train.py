@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -143,6 +144,17 @@ def test_export_writes_the_hugging_face_layout(trained):
     taps = json.loads((hf_dir / "taps.json").read_text(encoding="utf-8"))
     assert taps["blend_k"] == 4
     assert len(taps["letter_token_ids"]) == 26
+    tokenizer_config = json.loads(
+        (hf_dir / "tokenizer_config.json").read_text(encoding="utf-8")
+    )
+    special = {
+        entry["content"]: int(token_id)
+        for token_id, entry in tokenizer_config["added_tokens_decoder"].items()
+        if entry["special"]
+    }
+    assert special["<typed_start>"] == taps["typed_start_id"]
+    assert special["<typed_end>"] == taps["typed_end_id"]
+    assert "<swipe>" in special
     weights = load_file(str(hf_dir / "model.safetensors"))
     assert weights["model.embed_tokens.weight"].dtype == torch.float16
     assert "lm_head.weight" in weights
@@ -170,6 +182,14 @@ def test_export_builds_a_q6_k_gguf_llama_cpp_can_load(trained):
     assert gguf.is_file()
     assert gguf.stat().st_size > 0
     assert export["conversion"]["gguf"]["quantization"] == "Q6_K"
+    # llama.cpp must read each marker as one token, as in training.
+    tokens = subprocess.run(
+        ["llama-tokenize", "-m", str(gguf), "-p", "<typed_start><typed_end>", "--ids", "--log-disable"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    manifest = read_manifest(trained / "manifest.json")
+    ids = [manifest["tokenizer"]["typed_start_id"], manifest["tokenizer"]["typed_end_id"]]
+    assert tokens.strip().endswith(f"{ids[0]}, {ids[1]}]"), tokens
     assert export["conversion"]["f16"]["bytes"] > 0
     assert len(export["llama_cli_checks"]) == 5
     assert all(check["returncode"] == 0 for check in export["llama_cli_checks"])

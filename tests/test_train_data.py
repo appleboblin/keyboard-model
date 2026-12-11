@@ -78,6 +78,11 @@ def test_next_word_example_has_context_then_the_target(examples, built):
 
     assert example.input_ids[0] == tokenizer.bos_id
     assert example.input_ids[-len(target) :] == tuple(target)
+    # The markers with nothing between them show where the context stops.
+    assert example.input_ids[-len(target) - 2 : -len(target)] == (
+        tokenizer.typed_start_id,
+        tokenizer.typed_end_id,
+    )
     assert example.labels[-len(target) :] == tuple(target)
     assert all(value == IGNORE_INDEX for value in example.labels[: -len(target)])
     assert example.tap_positions == ()

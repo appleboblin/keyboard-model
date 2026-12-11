@@ -2,7 +2,7 @@
 
 A small English language model for on-device keyboard prediction and typo correction, trained from openly licensed text. It's built for a personal fork of HeliBoard ([appleboblin/HeliBoard](https://github.com/appleboblin/HeliBoard)) that adds Zhuyin input, and aims for about 30 MB, small enough to ship inside the app and run on the phone with [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
-Nothing is trained yet. The plan and the research behind it are in [appleboblin/zhuyin-keyboard#5](https://github.com/appleboblin/zhuyin-keyboard/issues/5).
+Only a short test model is trained so far. The plan and the research behind it are in [appleboblin/zhuyin-keyboard#5](https://github.com/appleboblin/zhuyin-keyboard/issues/5).
 
 This is a personal project. You're welcome to use it, fork it, and open issues or pull requests, but there's no promise they'll be looked at.
 
@@ -64,3 +64,21 @@ python -m keyboard_model.taps sample
 python -m keyboard_model.taps benchmark --words 200000
 
 ```
+## Training and export
+
+The model is a small Llama (8 layers, width 512, about 30M parameters) that reads the context, then the word being typed as blended taps between `<typed_start>` and `<typed_end>`, then writes the word and an end token. A next-word suggestion uses the same frame with no taps. Each tap enters the model as the weighted sum of the embeddings of its nearest letters.
+
+```sh
+# Train for the minutes set in configs/train.toml (10 by default).
+python -m keyboard_model.train --run runs/smoke
+
+# Write next-word and typo examples from the checkpoint.
+python -m keyboard_model.predict --run runs/smoke --device cuda
+
+# Convert to a Q6_K GGUF with llama.cpp's own tools, and check it in llama.cpp.
+python -m keyboard_model.export --run runs/smoke
+```
+
+PyTorch runs on AMD GPUs through ROCm. The flake pins a nixpkgs release whose ROCm PyTorch is in the NixOS binary cache, so `nix develop` downloads it (about 6.6 GB) instead of compiling it for hours. Before moving that pin, run `nix build --dry-run .#devShells.x86_64-linux.default` and check that only small wrappers are listed under "will be built".
+
+Training uses bfloat16. On the RX 7900 XTX with PyTorch 2.14, ROCm's memory-efficient attention kernel gives wrong results in float32, so the model leaves that kernel out for float32 on the GPU; `tests/test_model.py` checks this when a GPU is present.

@@ -343,8 +343,13 @@ def evaluate(
     batch_size: int,
     count: int,
     typed_share: float,
+    autocast: dict[str, Any] | None = None,
 ) -> dict[str, float | None]:
-    """Token-weighted loss on evenly spaced held-out examples."""
+    """Token-weighted loss on evenly spaced held-out examples.
+
+    Pass the training run's autocast settings, so the loss measures the
+    model the way it was trained.
+    """
     model.eval()
     result: dict[str, float | None] = {"next": None, "typed": None}
     pools = {
@@ -372,14 +377,16 @@ def evaluate(
                     for pair in chunk
                 ]
             batch = to_device(collate(items, tokenizer.pad_id), device)
-            _, loss = model(
-                batch["input_ids"],
-                tap_ids=batch["tap_ids"],
-                tap_weights=batch["tap_weights"],
-                tap_positions=batch["tap_positions"],
-                tap_mask=batch["tap_mask"],
-                labels=batch["labels"],
-            )
+            no_autocast = {"device_type": device.type, "enabled": False}
+            with torch.no_grad(), torch.autocast(**(autocast or no_autocast)):
+                _, loss = model(
+                    batch["input_ids"],
+                    tap_ids=batch["tap_ids"],
+                    tap_weights=batch["tap_weights"],
+                    tap_positions=batch["tap_positions"],
+                    tap_mask=batch["tap_mask"],
+                    labels=batch["labels"],
+                )
             assert loss is not None
             tokens = target_tokens(batch["labels"])
             loss_sum += float(loss) * tokens
@@ -713,6 +720,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                     config.eval_batch_size,
                     config.eval_batches * config.eval_batch_size,
                     config.typed_share,
+                    autocast_kwargs,
                 )
                 history.append(
                     {
@@ -787,6 +795,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         config.eval_batch_size,
         config.eval_batches * config.eval_batch_size,
         config.typed_share,
+        autocast_kwargs,
     )
     history.append(
         {

@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import sentencepiece as spm
 import torch
 from safetensors.torch import save_file
 
@@ -26,6 +27,7 @@ from .data import load_tokenizer
 from .manifest import sha256_file, write_manifest
 from .model import ModelConfig
 from .predict import NEXT_WORD_PROMPTS, sample
+from .tokenizer import SPECIAL_TOKENS
 
 
 def _write_json(path: Path, data: Any) -> None:
@@ -62,6 +64,21 @@ def write_hf_directory(
     if not model_path.is_file():
         model_path = tokenizer_path
     shutil.copyfile(model_path, hf_dir / "tokenizer.model")
+    # The reserved pieces are listed as special so llama.cpp's converter marks
+    # them as control tokens. Otherwise llama.cpp splits "<typed_start>" in a
+    # prompt into ordinary text pieces and the model never sees the marker.
+    pieces = spm.SentencePieceProcessor(model_file=str(model_path))
+    added_tokens = {
+        str(pieces.piece_to_id(piece)): {
+            "content": piece,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "single_word": False,
+            "special": True,
+        }
+        for piece in SPECIAL_TOKENS
+    }
     _write_json(
         hf_dir / "tokenizer_config.json",
         {
@@ -72,6 +89,7 @@ def write_hf_directory(
             "bos_token": "<s>",
             "eos_token": "</s>",
             "pad_token": "<unk>",
+            "added_tokens_decoder": added_tokens,
         },
     )
     _write_json(
@@ -190,12 +208,15 @@ def check_with_llama_cli(path: Path, prompts: tuple[str, ...]) -> list[dict[str,
         raise RuntimeError("llama.cpp tools are not on PATH; run inside `nix develop`")
     results = []
     for prompt in prompts:
+        # The same frame the model was trained on: a next word is a typed
+        # word with no taps. llama.cpp reads the markers as special tokens.
+        framed = prompt.strip() + "<typed_start><typed_end>"
         command = [
             tool,
             "-m",
             str(path),
             "-p",
-            prompt,
+            framed,
             "-n",
             "8",
             "--temp",

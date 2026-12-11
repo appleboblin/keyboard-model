@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 import torch
 
 from keyboard_model.model import KeyboardModel, ModelConfig, precompute_rope
@@ -150,3 +151,17 @@ def test_parameter_count_for_the_smoke_model():
     )
     assert model.parameter_count() == expected
     assert 35_000_000 < model.parameter_count() < 40_000_000
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_float32_on_the_gpu_matches_the_cpu():
+    # ROCm's memory-efficient attention kernel is wrong in float32 on some
+    # cards, so the model must not use it there. The sequence is long enough
+    # for PyTorch to pick that kernel when it's allowed.
+    torch.manual_seed(0)
+    model = KeyboardModel(tiny_config(max_position_embeddings=64)).eval()
+    input_ids = torch.randint(3, model.config.vocab_size, (2, 40))
+    with torch.no_grad():
+        on_cpu, _ = model(input_ids)
+        on_gpu, _ = model.cuda()(input_ids.cuda())
+    assert torch.allclose(on_gpu.cpu(), on_cpu, atol=1e-3)

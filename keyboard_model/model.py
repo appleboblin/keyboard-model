@@ -21,6 +21,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 
 @dataclass(frozen=True)
@@ -124,6 +125,15 @@ def precompute_rope(
     return embeddings.cos(), embeddings.sin()
 
 
+_ATTENTION_BACKENDS = [
+    SDPBackend.FLASH_ATTENTION,
+    SDPBackend.EFFICIENT_ATTENTION,
+    SDPBackend.CUDNN_ATTENTION,
+    SDPBackend.MATH,
+]
+_FLOAT32_GPU_BACKENDS = [SDPBackend.FLASH_ATTENTION, SDPBackend.MATH]
+
+
 class LlamaAttention(nn.Module):
     def __init__(self, config: ModelConfig) -> None:
         super().__init__()
@@ -178,13 +188,20 @@ class LlamaAttention(nn.Module):
 
         # Right padding is safe with a causal mask: real positions never see
         # the padding, and padded positions are ignored by the loss.
-        attended = F.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            is_causal=True,
-            scale=1.0 / math.sqrt(self.head_dim),
-        )
+        # On ROCm (seen on an RX 7900 XTX with PyTorch 2.14), the memory-efficient
+        # kernel gives wrong results in float32; bfloat16 and the other kernels
+        # are right. Leave it out for float32 on the GPU.
+        backends = _ATTENTION_BACKENDS
+        if query.is_cuda and query.dtype == torch.float32:
+            backends = _FLOAT32_GPU_BACKENDS
+        with sdpa_kernel(backends):
+            attended = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                is_causal=True,
+                scale=1.0 / math.sqrt(self.head_dim),
+            )
         attended = attended.transpose(1, 2).reshape(batch, length, -1)
         return self.o_proj(attended)
 

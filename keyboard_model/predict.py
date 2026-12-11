@@ -87,10 +87,11 @@ def _build_batch(
     tap_weights: list[list[float]] = []
     tap_positions: list[int] = []
 
+    # Every request uses the typed-word frame; a next word just has no taps.
+    input_ids.append(tokenizer.typed_start_id)
     if taps is not None:
         if tap_config is None or layout is None:
             raise ValueError("tap input needs the tap config and layout")
-        input_ids.append(tokenizer.typed_start_id)
         start = len(input_ids)
         letters, weights = blend_taps(
             taps.taps, layout, tap_config.blend_k, tap_config.blend_temperature
@@ -101,7 +102,7 @@ def _build_batch(
             tap_ids.append([int(value) for value in letter_ids[row]])
             tap_weights.append([float(value) for value in row_weights])
         input_ids.extend([0] * len(letters))
-        input_ids.append(tokenizer.typed_end_id)
+    input_ids.append(tokenizer.typed_end_id)
 
     blend = len(tap_ids[0]) if tap_ids else 1
     taps_count = max(1, len(tap_ids))

@@ -11,7 +11,7 @@ name = "smoke"
 seed = 20261211
 
 [data]
-path = "data/mix-a-30-scale-0.001"
+path = "data/open-30-scale-0.001"
 tokenizer = "data/mix-a-30/tokenizer"
 typed_share = 0.8
 context_tokens = 32

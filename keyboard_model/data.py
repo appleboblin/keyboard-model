@@ -171,8 +171,19 @@ class Examples:
         # stops and prediction knows when to stop generating.
         target = np.append(self.target(word), tokenizer.eos_id)
         if prefix is None:
-            input_ids = (tokenizer.bos_id, *context.tolist(), *target.tolist())
-            labels = (IGNORE_INDEX,) * (1 + len(context)) + tuple(target.tolist())
+            # A next-word example is a typed word with no taps yet. Without the
+            # markers nothing shows where the context stops, and the end token
+            # would be a fair guess after any word.
+            input_ids = (
+                tokenizer.bos_id,
+                *context.tolist(),
+                tokenizer.typed_start_id,
+                tokenizer.typed_end_id,
+                *target.tolist(),
+            )
+            labels = (IGNORE_INDEX,) * (len(input_ids) - len(target)) + tuple(
+                target.tolist()
+            )
             return TrainingExample(
                 input_ids=tuple(input_ids),
                 labels=labels,
