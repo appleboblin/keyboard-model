@@ -1,0 +1,201 @@
+"""Training-loop and export-layout tests, run on the CPU with a tiny model."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from safetensors.torch import load_file
+
+from keyboard_model.config import load_config
+from keyboard_model.download import build
+from keyboard_model.export import run_export, write_hf_directory
+from keyboard_model.manifest import read_manifest
+from keyboard_model.tokenizer import train
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+@pytest.fixture(scope="module")
+def trained(tmp_path_factory):
+    data_dir = tmp_path_factory.mktemp("train")
+    build(
+        load_config(FIXTURES / "mix-test.toml"),
+        data_dir,
+        scale=1.0,
+        max_shard_bytes=4096,
+    )
+    tokenizer_dir = data_dir / "tokenizer"
+    train(
+        data_dir,
+        tokenizer_dir,
+        vocab_size=256,
+        sample_bytes=1_000_000,
+        seed=1234,
+    )
+
+    run_dir = tmp_path_factory.mktemp("run") / "tiny"
+    config_path = run_dir.parent / "tiny.toml"
+    config_path.write_text(
+        f"""
+name = "tiny"
+seed = 1234
+
+[data]
+path = "{data_dir}"
+tokenizer = "{tokenizer_dir}"
+typed_share = 0.5
+context_tokens = 8
+max_taps = 8
+max_target_tokens = 6
+val_fraction = 0.5
+
+[taps]
+config = "{ROOT / 'configs' / 'taps.toml'}"
+layout = "{ROOT / 'configs' / 'layouts' / 'qwerty.toml'}"
+
+[model]
+vocab_size = 256
+hidden_size = 256
+intermediate_size = 512
+num_hidden_layers = 1
+num_attention_heads = 4
+num_key_value_heads = 4
+max_position_embeddings = 64
+rms_norm_eps = 0.00001
+rope_theta = 10000.0
+
+[training]
+batch_size = 4
+learning_rate = 0.002
+min_learning_rate = 0.0002
+weight_decay = 0.1
+warmup_steps = 1
+grad_clip = 1.0
+max_steps = 2
+log_every = 1
+eval_every = 1
+eval_batches = 1
+eval_batch_size = 2
+checkpoint_every = 1
+device = "cpu"
+dtype = "float32"
+""",
+        encoding="utf-8",
+    )
+    from keyboard_model.train import load_run_config, run
+
+    result = run(
+        load_run_config(config_path),
+        SimpleNamespace(run=run_dir, dry_run=False),
+    )
+    assert result == 0
+    return run_dir
+
+
+def test_the_tiny_run_finishes_and_writes_a_manifest(trained):
+    manifest = read_manifest(trained / "manifest.json")
+    assert manifest["status"] == "finished"
+    assert manifest["training"]["steps"] == 2
+    assert manifest["training"]["input_tokens"] > 0
+    assert manifest["training"]["target_tokens"] > 0
+    assert manifest["training"]["final_validation"]["next"] is not None
+    assert (trained / "step-000001.pt").is_file()
+    assert (trained / "final.pt").is_file()
+    assert len(manifest["checkpoints"]) >= 2
+    assert manifest["data"]["words"] > 0
+    assert manifest["tokenizer"]["model_sha256"]
+    assert manifest["taps"]["settings"]["blend_k"] == 4
+    assert manifest["git"]["commit"]
+    history = manifest["training"]["history"]
+    assert any("train_loss" in entry for entry in history)
+    assert any("validation" in entry for entry in history)
+
+
+def test_the_checkpoint_keeps_the_model_shape_and_config(trained):
+    payload = torch.load(trained / "final.pt", map_location="cpu", weights_only=False)
+    assert payload["model_config"]["hidden_size"] == 256
+    assert payload["step"] == 2
+    assert "model.layers.0.self_attn.q_proj.weight" in payload["model"]
+    assert payload["tokenizer"]["letter_token_ids"]
+
+
+def test_export_writes_the_hugging_face_layout(trained):
+    manifest = read_manifest(trained / "manifest.json")
+    payload = torch.load(trained / "final.pt", map_location="cpu", weights_only=False)
+    hf_dir = write_hf_directory(
+        trained,
+        payload,
+        Path(manifest["tokenizer"]["path"]),
+        manifest["taps"]["settings"],
+    )
+    config = json.loads((hf_dir / "config.json").read_text(encoding="utf-8"))
+    assert config["architectures"] == ["LlamaForCausalLM"]
+    assert config["vocab_size"] == 256
+    assert config["hidden_size"] == 256
+    assert (hf_dir / "tokenizer.model").is_file()
+    taps = json.loads((hf_dir / "taps.json").read_text(encoding="utf-8"))
+    assert taps["blend_k"] == 4
+    assert len(taps["letter_token_ids"]) == 26
+    tokenizer_config = json.loads(
+        (hf_dir / "tokenizer_config.json").read_text(encoding="utf-8")
+    )
+    special = {
+        entry["content"]: int(token_id)
+        for token_id, entry in tokenizer_config["added_tokens_decoder"].items()
+        if entry["special"]
+    }
+    assert special["<typed_start>"] == taps["typed_start_id"]
+    assert special["<typed_end>"] == taps["typed_end_id"]
+    assert "<swipe>" in special
+    weights = load_file(str(hf_dir / "model.safetensors"))
+    assert weights["model.embed_tokens.weight"].dtype == torch.float16
+    assert "lm_head.weight" in weights
+
+    with pytest.raises(FileExistsError):
+        write_hf_directory(
+            trained,
+            payload,
+            Path(manifest["tokenizer"]["path"]),
+            manifest["taps"]["settings"],
+        )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("LLAMA_CPP_SRC") or shutil.which("llama-completion") is None,
+    reason="llama.cpp conversion tools are not in this environment",
+)
+def test_export_builds_a_q6_k_gguf_llama_cpp_can_load(trained):
+    pytest.importorskip("transformers")
+    shutil.rmtree(trained / "hf", ignore_errors=True)
+    export = run_export(
+        trained, llama_cpp_src=Path(os.environ["LLAMA_CPP_SRC"])
+    )
+    gguf = Path(export["conversion"]["gguf"]["path"])
+    assert gguf.is_file()
+    assert gguf.stat().st_size > 0
+    assert export["conversion"]["gguf"]["quantization"] == "Q6_K"
+    # llama.cpp must read each marker as one token, as in training.
+    tokens = subprocess.run(
+        ["llama-tokenize", "-m", str(gguf), "-p", "<typed_start><typed_end>", "--ids", "--log-disable"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    manifest = read_manifest(trained / "manifest.json")
+    ids = [manifest["tokenizer"]["typed_start_id"], manifest["tokenizer"]["typed_end_id"]]
+    assert tokens.strip().endswith(f"{ids[0]}, {ids[1]}]"), tokens
+    assert export["conversion"]["f16"]["bytes"] > 0
+    assert len(export["llama_cli_checks"]) == 5
+    assert all(check["returncode"] == 0 for check in export["llama_cli_checks"])
+    assert export["llama_cli_load"] is None or (
+        export["llama_cli_load"]["returncode"] == 0
+    )
+    samples = json.loads((trained / "samples.json").read_text(encoding="utf-8"))
+    assert len(samples["next_word"]) == 5
+    assert len(samples["typo"]) == 5

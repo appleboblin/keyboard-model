@@ -196,3 +196,34 @@ def test_digits_and_punctuation_pass_through_unchanged(layout, config):
     ]
     assert chunks == [", ", "! 42 ", " (", ") ", " $3.50."]
     assert all(re.search("[A-Za-z]", chunk) is None for chunk in chunks)
+
+
+def test_a_contraction_is_one_word_and_taps_drop_the_apostrophe(layout, config):
+    clean = config.level("clean")
+    result = simulate_word("I'm", layout, clean, random.Random(3))
+    assert result.target == "I'm"
+    assert len(result.taps) == 2
+    assert result.reading(layout) == "im"
+    assert result.errors == ()
+
+    text = "I'm sure it's fine, don't worry."
+    simulated = simulate_text(text, layout, config, seed=4)
+    assert simulated.original_text() == text
+    assert [word.target for word in simulated.words] == [
+        "I'm",
+        "sure",
+        "it's",
+        "fine",
+        "don't",
+        "worry",
+    ]
+    assert simulated.words[0].reading(layout) == "im"
+    assert simulated.words[2].reading(layout) == "its"
+    assert simulated.words[4].reading(layout) == "dont"
+
+
+def test_apostrophes_must_sit_between_letters(layout, config):
+    clean = config.level("clean")
+    for word in ("'im", "im'", "i''m", "123", ""):
+        with pytest.raises(ValueError):
+            simulate_word(word, layout, clean, random.Random(1))

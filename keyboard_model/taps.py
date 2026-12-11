@@ -32,7 +32,10 @@ from functools import cached_property
 from pathlib import Path
 
 LETTERS = string.ascii_lowercase
-WORD_RE = re.compile(r"[A-Za-z]+")
+# An apostrophe between letters belongs to the word, so "I'm" is one target.
+# The taps still cover only the letters; the apostrophe is the one key the
+# simulator deliberately drops.
+WORD_RE = re.compile(r"[A-Za-z]+(?:'[A-Za-z]+)*")
 DEFAULT_LAYOUT = (
     Path(__file__).resolve().parents[1] / "configs" / "layouts" / "qwerty.toml"
 )
@@ -406,12 +409,23 @@ def simulate_word(
     level: Level,
     rng: random.Random,
 ) -> WordTaps:
-    """Turn one letter word into taps, applying the level's errors."""
-    if not word or not word.isascii() or not word.isalpha():
-        raise ValueError("a word must be ASCII letters only")
+    """Turn one word into taps, applying the level's errors.
+
+    A word may contain apostrophes between letters (``I'm``, ``don't``).  They
+    are part of the target but are not tapped, which is the dropped-apostrophe
+    typo the keyboard has to correct.
+    """
+    if not word or not word.isascii() or not all(
+        char.isalpha() or char == "'" for char in word
+    ):
+        raise ValueError("a word must be ASCII letters, with apostrophes between")
+    if word.startswith("'") or word.endswith("'") or "''" in word:
+        raise ValueError("apostrophes must sit between letters")
+    if not any(char.isalpha() for char in word):
+        raise ValueError("a word must contain a letter")
 
     target = word
-    letters = list(word.lower())
+    letters = [char for char in word.lower() if char.isalpha()]
     errors: list[TypingError] = []
 
     if level.swap > 0:

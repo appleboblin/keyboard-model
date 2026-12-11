@@ -1,0 +1,870 @@
+"""Train the small keyboard model and save a run manifest and checkpoints.
+
+The model is the ~30 MB-class Llama described in ``keyboard_model.model``.  It
+reads the context before the cursor and, for a half-typed word, a sequence of
+taps read as blends of the letter pieces.  A batch mixes next-word examples
+with typed-word examples at the share in ``configs/train.toml``.
+
+    python -m keyboard_model.train --config configs/train.toml --run runs/smoke
+
+The smoke run uses ``--scale 0.001`` data and stops after about ten minutes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+import torch
+
+from .data import (
+    IGNORE_INDEX,
+    ExampleSampler,
+    Examples,
+    TokenizerInfo,
+    TrainingExample,
+    build_examples,
+    load_tokenizer,
+)
+from .manifest import sha256_file, write_manifest
+from .model import KeyboardModel, ModelConfig
+from .taps import load_layout, load_tap_config
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CONFIG = ROOT / "configs" / "train.toml"
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    name: str
+    seed: int
+    data_path: Path
+    tokenizer_path: Path
+    tap_config_path: Path
+    layout_path: Path
+    model: ModelConfig
+    typed_share: float
+    context_tokens: int
+    max_taps: int
+    max_target_tokens: int
+    val_fraction: float
+    batch_size: int
+    learning_rate: float
+    min_learning_rate: float
+    weight_decay: float
+    warmup_steps: int
+    grad_clip: float
+    minutes: float | None
+    max_steps: int | None
+    log_every: int
+    eval_every: int
+    eval_batches: int
+    eval_batch_size: int
+    checkpoint_every: int
+    device: str
+    dtype: str
+    raw: dict[str, Any]
+    path: Path
+    sha256: str
+
+
+def _section(raw: dict[str, Any], name: str) -> dict[str, Any]:
+    section = raw.get(name, {})
+    if not isinstance(section, dict):
+        raise ValueError(f"config section [{name}] must be a table")
+    return section
+
+
+def load_run_config(path: str | Path) -> RunConfig:
+    import tomllib
+
+    path = Path(path)
+    raw = tomllib.loads(path.read_bytes().decode("utf-8"))
+
+    model_raw = dict(_section(raw, "model"))
+    allowed = set(ModelConfig.__dataclass_fields__)
+    unknown = sorted(set(model_raw) - allowed)
+    if unknown:
+        raise ValueError(f"{path}: unknown [model] keys: {', '.join(unknown)}")
+    model = ModelConfig(**model_raw)
+
+    data_cfg = _section(raw, "data")
+    taps_cfg = _section(raw, "taps")
+    train = _section(raw, "training")
+
+    def resolved(value: str) -> Path:
+        candidate = Path(value)
+        return candidate if candidate.is_absolute() else ROOT / candidate
+
+    name = str(raw.get("name", "run"))
+    seed = int(raw.get("seed", 20261211))
+    minutes_value = train.get("minutes", 10)
+    max_steps_value = train.get("max_steps")
+    return RunConfig(
+        name=name,
+        seed=seed,
+        data_path=resolved(str(data_cfg.get("path", "data/mix-a-30-scale-0.001"))),
+        tokenizer_path=resolved(
+            str(data_cfg.get("tokenizer", "data/mix-a-30/tokenizer"))
+        ),
+        tap_config_path=resolved(str(taps_cfg.get("config", "configs/taps.toml"))),
+        layout_path=resolved(
+            str(taps_cfg.get("layout", "configs/layouts/qwerty.toml"))
+        ),
+        model=model,
+        typed_share=float(data_cfg.get("typed_share", 0.8)),
+        context_tokens=int(data_cfg.get("context_tokens", 32)),
+        max_taps=int(data_cfg.get("max_taps", 24)),
+        max_target_tokens=int(data_cfg.get("max_target_tokens", 12)),
+        val_fraction=float(data_cfg.get("val_fraction", 0.05)),
+        batch_size=int(train.get("batch_size", 64)),
+        learning_rate=float(train.get("learning_rate", 3e-3)),
+        min_learning_rate=float(train.get("min_learning_rate", 3e-4)),
+        weight_decay=float(train.get("weight_decay", 0.1)),
+        warmup_steps=int(train.get("warmup_steps", 100)),
+        grad_clip=float(train.get("grad_clip", 1.0)),
+        minutes=float(minutes_value) if minutes_value is not None else None,
+        max_steps=int(max_steps_value) if max_steps_value is not None else None,
+        log_every=int(train.get("log_every", 20)),
+        eval_every=int(train.get("eval_every", 500)),
+        eval_batches=int(train.get("eval_batches", 8)),
+        eval_batch_size=int(train.get("eval_batch_size", 32)),
+        checkpoint_every=int(train.get("checkpoint_every", 1000)),
+        device=str(train.get("device", "auto")),
+        dtype=str(train.get("dtype", "bfloat16")),
+        raw=raw,
+        path=path,
+        sha256=sha256_file(path),
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument("--run", type=Path, default=None)
+    parser.add_argument("--data", type=Path, default=None)
+    parser.add_argument("--tokenizer", type=Path, default=None)
+    parser.add_argument("--tap-config", type=Path, default=None)
+    parser.add_argument("--layout", type=Path, default=None)
+    parser.add_argument("--minutes", type=float, default=None)
+    parser.add_argument("--max-steps", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--typed-share", type=float, default=None)
+    parser.add_argument("--device", choices=("auto", "cuda", "cpu"), default=None)
+    parser.add_argument("--log-every", type=int, default=None)
+    parser.add_argument("--eval-every", type=int, default=None)
+    parser.add_argument("--checkpoint-every", type=int, default=None)
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="build the examples and print their counts, then stop",
+    )
+    return parser.parse_args(argv)
+
+
+def apply_overrides(config: RunConfig, args: argparse.Namespace) -> RunConfig:
+    def resolved(value: Path) -> Path:
+        return value if value.is_absolute() else (ROOT / value).resolve()
+
+    values = {field: getattr(config, field) for field in config.__dataclass_fields__}
+    if args.data is not None:
+        values["data_path"] = resolved(args.data)
+    if args.tokenizer is not None:
+        values["tokenizer_path"] = resolved(args.tokenizer)
+    if args.tap_config is not None:
+        values["tap_config_path"] = resolved(args.tap_config)
+    if args.layout is not None:
+        values["layout_path"] = resolved(args.layout)
+    if args.minutes is not None:
+        values["minutes"] = args.minutes
+    if args.max_steps is not None:
+        values["max_steps"] = args.max_steps
+    if args.batch_size is not None:
+        values["batch_size"] = args.batch_size
+    if args.seed is not None:
+        values["seed"] = args.seed
+    if args.typed_share is not None:
+        values["typed_share"] = args.typed_share
+    if args.device is not None:
+        values["device"] = args.device
+    if args.log_every is not None:
+        values["log_every"] = args.log_every
+    if args.eval_every is not None:
+        values["eval_every"] = args.eval_every
+    if args.checkpoint_every is not None:
+        values["checkpoint_every"] = args.checkpoint_every
+    return RunConfig(**values)
+
+
+def choose_device(requested: str) -> torch.device:
+    if requested == "cpu":
+        return torch.device("cpu")
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "PyTorch cannot see a GPU. This training run must not fall back to "
+            "the CPU; check the ROCm device with "
+            "`python -c 'import torch; print(torch.cuda.is_available())'`."
+        )
+    return torch.device("cuda")
+
+
+def git_info() -> dict[str, Any]:
+    def run(*args: str) -> str:
+        return subprocess.run(
+            args,
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    try:
+        return {
+            "commit": run("git", "rev-parse", "HEAD"),
+            "branch": run("git", "rev-parse", "--abbrev-ref", "HEAD"),
+            "dirty": bool(run("git", "status", "--porcelain")),
+        }
+    except (OSError, subprocess.CalledProcessError):
+        return {"commit": "", "branch": "", "dirty": True}
+
+
+def tap_settings(config: Any) -> dict[str, Any]:
+    return {
+        "seed": config.seed,
+        "blend_k": config.blend_k,
+        "blend_temperature": config.blend_temperature,
+        "levels": [
+            {
+                "name": level.name,
+                "weight": level.weight,
+                "scatter_x": level.scatter_x,
+                "scatter_y": level.scatter_y,
+                "neighbour": level.neighbour,
+                "drop": level.drop,
+                "double": level.double,
+                "swap": level.swap,
+            }
+            for level in config.levels
+        ],
+    }
+
+
+def collate(
+    examples: Sequence[TrainingExample], pad_id: int
+) -> dict[str, torch.Tensor]:
+    """Pad a list of examples into tensors for one step."""
+    batch = len(examples)
+    length = max(len(example) for example in examples)
+    taps = max((len(example.tap_positions) for example in examples), default=0)
+    taps = max(1, taps)
+    blend = 1
+    for example in examples:
+        if example.tap_ids:
+            blend = max(blend, len(example.tap_ids[0]))
+
+    input_ids = torch.full((batch, length), pad_id, dtype=torch.long)
+    labels = torch.full((batch, length), IGNORE_INDEX, dtype=torch.long)
+    tap_positions = torch.zeros((batch, taps), dtype=torch.long)
+    tap_mask = torch.zeros((batch, taps), dtype=torch.bool)
+    tap_ids = torch.zeros((batch, taps, blend), dtype=torch.long)
+    tap_weights = torch.zeros((batch, taps, blend), dtype=torch.float32)
+    lengths = torch.zeros(batch, dtype=torch.long)
+
+    for row, example in enumerate(examples):
+        length_here = len(example)
+        input_ids[row, :length_here] = torch.tensor(example.input_ids)
+        labels[row, :length_here] = torch.tensor(example.labels)
+        lengths[row] = length_here
+        for column, position in enumerate(example.tap_positions):
+            tap_positions[row, column] = position
+            tap_mask[row, column] = True
+            tap_ids[row, column] = torch.tensor(example.tap_ids[column])
+            tap_weights[row, column] = torch.tensor(example.tap_weights[column])
+    return {
+        "input_ids": input_ids,
+        "labels": labels,
+        "tap_positions": tap_positions,
+        "tap_mask": tap_mask,
+        "tap_ids": tap_ids,
+        "tap_weights": tap_weights,
+        "lengths": lengths,
+    }
+
+
+def to_device(batch: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
+    return {
+        key: value.to(device, non_blocking=True) if isinstance(value, torch.Tensor) else value
+        for key, value in batch.items()
+    }
+
+
+def target_tokens(labels: torch.Tensor) -> int:
+    return int((labels != IGNORE_INDEX).sum())
+
+
+def learning_rate(
+    step: int,
+    elapsed: float,
+    total_seconds: float | None,
+    max_steps: int | None,
+    base: float,
+    minimum: float,
+    warmup: int,
+) -> float:
+    if warmup > 0 and step < warmup:
+        return base * (step + 1) / warmup
+    if max_steps:
+        progress = min(1.0, step / max_steps)
+    elif total_seconds:
+        progress = min(1.0, elapsed / total_seconds)
+    else:
+        progress = 0.0
+    return minimum + 0.5 * (base - minimum) * (1.0 + math.cos(math.pi * progress))
+
+
+@torch.no_grad()
+def evaluate(
+    model: KeyboardModel,
+    examples: Examples,
+    tokenizer: TokenizerInfo,
+    device: torch.device,
+    batch_size: int,
+    count: int,
+    typed_share: float,
+    autocast: dict[str, Any] | None = None,
+) -> dict[str, float | None]:
+    """Token-weighted loss on evenly spaced held-out examples.
+
+    Pass the training run's autocast settings, so the loss measures the
+    model the way it was trained.
+    """
+    model.eval()
+    result: dict[str, float | None] = {"next": None, "typed": None}
+    pools = {
+        "next": (examples.val_next_pool, None),
+        "typed": (examples.val_typed_pool, typed_share),
+    }
+    for kind, (pool, _) in pools.items():
+        if len(pool) == 0:
+            continue
+        total = min(count, len(pool))
+        indices = np.linspace(0, len(pool) - 1, total).round().astype(np.int64)
+        specs = [pool[index] for index in indices]
+        chunks = [
+            specs[start : start + batch_size]
+            for start in range(0, len(specs), batch_size)
+        ]
+        loss_sum = 0.0
+        token_count = 0
+        for chunk in chunks:
+            if kind == "next":
+                items = [examples.example(tokenizer, int(word)) for word in chunk]
+            else:
+                items = [
+                    examples.example(tokenizer, int(pair[0]), int(pair[1]))
+                    for pair in chunk
+                ]
+            batch = to_device(collate(items, tokenizer.pad_id), device)
+            no_autocast = {"device_type": device.type, "enabled": False}
+            with torch.no_grad(), torch.autocast(**(autocast or no_autocast)):
+                _, loss = model(
+                    batch["input_ids"],
+                    tap_ids=batch["tap_ids"],
+                    tap_weights=batch["tap_weights"],
+                    tap_positions=batch["tap_positions"],
+                    tap_mask=batch["tap_mask"],
+                    labels=batch["labels"],
+                )
+            assert loss is not None
+            tokens = target_tokens(batch["labels"])
+            loss_sum += float(loss) * tokens
+            token_count += tokens
+        result[kind] = loss_sum / token_count if token_count else None
+    model.train()
+    return result
+
+
+def save_checkpoint(
+    path: Path,
+    model: KeyboardModel,
+    optimizer: torch.optim.Optimizer,
+    step: int,
+    input_tokens: int,
+    target_token_count: int,
+    config: RunConfig,
+    examples: Examples,
+    tokenizer: TokenizerInfo,
+    history: list[dict[str, Any]],
+) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    payload = {
+        "schema": 1,
+        "model_config": asdict(model.config),
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "step": step,
+        "input_tokens": input_tokens,
+        "target_tokens": target_token_count,
+        "config": config.raw,
+        "config_sha256": config.sha256,
+        "data": examples.stats,
+        "tokenizer": {
+            "path": str(tokenizer.path),
+            "model_sha256": tokenizer.model_sha256,
+            "vocab_size": tokenizer.vocab_size,
+            "bos_id": tokenizer.bos_id,
+            "eos_id": tokenizer.eos_id,
+            "pad_id": tokenizer.pad_id,
+            "typed_start_id": tokenizer.typed_start_id,
+            "typed_end_id": tokenizer.typed_end_id,
+            "letter_token_ids": list(tokenizer.letter_token_ids),
+        },
+        "history": history,
+    }
+    torch.save(payload, temporary)
+    os.replace(temporary, path)
+    return {
+        "path": str(path),
+        "step": step,
+        "bytes": path.stat().st_size,
+        "sha256": sha256_file(path),
+    }
+
+
+def run(config: RunConfig, args: argparse.Namespace) -> int:
+    if config.minutes is None and config.max_steps is None:
+        raise ValueError("set training.minutes or training.max_steps")
+    if config.minutes is not None and config.minutes <= 0:
+        raise ValueError("training.minutes must be positive")
+    if config.max_steps is not None and config.max_steps < 0:
+        raise ValueError("training.max_steps must not be negative")
+    if config.log_every < 1:
+        raise ValueError("training.log_every must be positive")
+    if config.typed_share < 0 or config.typed_share > 1:
+        raise ValueError("data.typed_share must be in [0, 1]")
+    if config.batch_size < 1:
+        raise ValueError("training.batch_size must be positive")
+    if config.dtype not in {"bfloat16", "float32"}:
+        raise ValueError("training.dtype must be bfloat16 or float32")
+
+    run_dir = (args.run or (ROOT / "runs" / config.name)).resolve()
+    if run_dir.exists() and any(run_dir.iterdir()):
+        raise FileExistsError(f"{run_dir} is not empty; choose a new --run directory")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    final_path = run_dir / "final.pt"
+    manifest_path = run_dir / "manifest.json"
+
+    tokenizer = load_tokenizer(config.tokenizer_path)
+    if tokenizer.vocab_size != config.model.vocab_size:
+        raise ValueError(
+            f"tokenizer has {tokenizer.vocab_size} pieces but the model has "
+            f"{config.model.vocab_size}"
+        )
+    if tokenizer.bos_id != config.model.bos_token_id:
+        raise ValueError("tokenizer BOS id and model bos_token_id disagree")
+    if tokenizer.eos_id != config.model.eos_token_id:
+        raise ValueError("tokenizer EOS id and model eos_token_id disagree")
+
+    layout = load_layout(config.layout_path)
+    tap_config = load_tap_config(config.tap_config_path)
+    examples = build_examples(
+        config.data_path,
+        tokenizer,
+        layout,
+        tap_config,
+        seed=config.seed,
+        max_context_tokens=config.context_tokens,
+        max_taps=config.max_taps,
+        max_target_tokens=config.max_target_tokens,
+        val_fraction=config.val_fraction,
+    )
+    if args.dry_run:
+        print(json.dumps(examples.stats, indent=2, sort_keys=True))
+        return 0
+    if len(examples.next_pool) == 0 or len(examples.typed_pool) == 0:
+        raise RuntimeError("the build produced no training examples")
+
+    random.seed(config.seed)
+    np.random.seed(config.seed)
+    torch.manual_seed(config.seed)
+    device = choose_device(config.device)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(config.seed)
+        torch.cuda.reset_peak_memory_stats()
+    torch.set_float32_matmul_precision("high")
+
+    model = KeyboardModel(config.model).to(device)
+    model.train()
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=config.learning_rate,
+        betas=(0.9, 0.95),
+        weight_decay=config.weight_decay,
+    )
+    sampler = ExampleSampler(
+        examples, typed_share=config.typed_share, seed=config.seed
+    )
+    autocast_kwargs = {
+        "device_type": device.type,
+        "dtype": torch.bfloat16,
+        "enabled": device.type == "cuda" and config.dtype == "bfloat16",
+    }
+
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    total_seconds = config.minutes * 60.0 if config.minutes else None
+    manifest: dict[str, Any] = {
+        "schema": 1,
+        "name": config.name,
+        "status": "running",
+        "started_at": started_at,
+        "run_dir": str(run_dir),
+        "command": " ".join(sys.argv),
+        "git": git_info(),
+        "config": {
+            "path": str(config.path),
+            "sha256": config.sha256,
+            "raw": config.raw,
+            "resolved": {
+                "data_path": str(config.data_path),
+                "tokenizer_path": str(config.tokenizer_path),
+                "tap_config_path": str(config.tap_config_path),
+                "layout_path": str(config.layout_path),
+                "typed_share": config.typed_share,
+                "context_tokens": config.context_tokens,
+                "max_taps": config.max_taps,
+                "max_target_tokens": config.max_target_tokens,
+                "val_fraction": config.val_fraction,
+                "batch_size": config.batch_size,
+                "learning_rate": config.learning_rate,
+                "min_learning_rate": config.min_learning_rate,
+                "warmup_steps": config.warmup_steps,
+                "minutes": config.minutes,
+                "max_steps": config.max_steps,
+                "dtype": config.dtype,
+            },
+        },
+        "data": examples.stats,
+        "tokenizer": {
+            "path": str(tokenizer.path),
+            "model_sha256": tokenizer.model_sha256,
+            "vocab_size": tokenizer.vocab_size,
+            "bos_id": tokenizer.bos_id,
+            "eos_id": tokenizer.eos_id,
+            "pad_id": tokenizer.pad_id,
+            "typed_start_id": tokenizer.typed_start_id,
+            "typed_end_id": tokenizer.typed_end_id,
+            "letter_token_ids": list(tokenizer.letter_token_ids),
+        },
+        "taps": {
+            "config_path": str(config.tap_config_path),
+            "config_sha256": sha256_file(config.tap_config_path),
+            "layout_path": str(config.layout_path),
+            "layout_sha256": sha256_file(config.layout_path),
+            "settings": tap_settings(tap_config),
+        },
+        "model": {
+            "parameters": model.parameter_count(),
+            "config": asdict(config.model),
+        },
+        "device": {
+            "type": device.type,
+            "name": (
+                torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+            ),
+            "torch": torch.__version__,
+            "hip": torch.version.hip,
+            "total_memory_bytes": (
+                torch.cuda.get_device_properties(0).total_memory
+                if device.type == "cuda"
+                else None
+            ),
+        },
+        "training": {
+            "steps": 0,
+            "examples": 0,
+            "input_tokens": 0,
+            "target_tokens": 0,
+            "seconds": 0.0,
+            "tokens_per_second": 0.0,
+            "peak_memory_bytes": None,
+            "peak_memory_reserved_bytes": None,
+            "final_train_loss": None,
+            "final_validation": None,
+            "history": [],
+        },
+        "checkpoints": [],
+        "export": None,
+    }
+    write_manifest(manifest_path, manifest)
+
+    history: list[dict[str, Any]] = []
+    recent: list[float] = []
+    step = 0
+    input_tokens = 0
+    target_token_count = 0
+    examples_seen = 0
+    train_started = time.monotonic()
+    last_log = train_started
+    window_loss = 0.0
+    window_steps = 0
+    window_tokens = 0
+
+    print(
+        f"{config.name}: {model.parameter_count():,} parameters on {manifest['device']['name']}"
+    )
+    print(
+        f"  {len(examples.next_pool):,} next-word and "
+        f"{len(examples.typed_pool):,} typed examples; "
+        f"batch {config.batch_size}, typed share {config.typed_share:.2f}"
+    )
+
+    try:
+        while True:
+            elapsed = time.monotonic() - train_started
+            if total_seconds is not None and elapsed >= total_seconds:
+                break
+            if config.max_steps is not None and step >= config.max_steps:
+                break
+
+            rate = learning_rate(
+                step,
+                elapsed,
+                total_seconds,
+                config.max_steps,
+                config.learning_rate,
+                config.min_learning_rate,
+                config.warmup_steps,
+            )
+            for group in optimizer.param_groups:
+                group["lr"] = rate
+
+            specs = sampler.batch(config.batch_size)
+            items = [
+                examples.example(tokenizer, word, prefix)
+                for word, prefix in specs
+            ]
+            batch = to_device(collate(items, tokenizer.pad_id), device)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(**autocast_kwargs):
+                _, loss = model(
+                    batch["input_ids"],
+                    tap_ids=batch["tap_ids"],
+                    tap_weights=batch["tap_weights"],
+                    tap_positions=batch["tap_positions"],
+                    tap_mask=batch["tap_mask"],
+                    labels=batch["labels"],
+                )
+            assert loss is not None
+            if not torch.isfinite(loss):
+                raise RuntimeError(f"non-finite loss at step {step}: {loss.item()}")
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
+            optimizer.step()
+
+            step += 1
+            value = float(loss.detach())
+            recent.append(value)
+            if len(recent) > 100:
+                recent.pop(0)
+            tokens_here = int(batch["lengths"].sum())
+            input_tokens += tokens_here
+            target_token_count += target_tokens(batch["labels"])
+            examples_seen += len(items)
+            window_loss += value
+            window_steps += 1
+            window_tokens += tokens_here
+
+            now = time.monotonic()
+            if step % config.log_every == 0 or now - last_log > 5.0:
+                elapsed_now = now - train_started
+                mean_loss = window_loss / max(1, window_steps)
+                rate_now = window_tokens / max(1e-9, now - last_log)
+                print(
+                    f"  step {step:,}  loss {mean_loss:.4f}  lr {rate:.2e}  "
+                    f"{rate_now:,.0f} tok/s  {elapsed_now:,.0f}s",
+                    flush=True,
+                )
+                history.append(
+                    {
+                        "step": step,
+                        "seconds": round(elapsed_now, 2),
+                        "train_loss": mean_loss,
+                        "learning_rate": rate,
+                        "tokens_per_second": round(rate_now, 1),
+                    }
+                )
+                window_loss = 0.0
+                window_steps = 0
+                window_tokens = 0
+                last_log = now
+
+            if config.eval_every and step % config.eval_every == 0:
+                validation = evaluate(
+                    model,
+                    examples,
+                    tokenizer,
+                    device,
+                    config.eval_batch_size,
+                    config.eval_batches * config.eval_batch_size,
+                    config.typed_share,
+                    autocast_kwargs,
+                )
+                history.append(
+                    {
+                        "step": step,
+                        "seconds": round(time.monotonic() - train_started, 2),
+                        "validation": validation,
+                    }
+                )
+                print(
+                    f"  validation at {step:,}: "
+                    f"next {validation['next'] if validation['next'] is not None else 'n/a'}  "
+                    f"typed {validation['typed'] if validation['typed'] is not None else 'n/a'}",
+                    flush=True,
+                )
+                manifest["training"]["history"] = history
+                write_manifest(manifest_path, manifest)
+
+            if config.checkpoint_every and step % config.checkpoint_every == 0:
+                checkpoint_path = run_dir / f"step-{step:06d}.pt"
+                saved = save_checkpoint(
+                    checkpoint_path,
+                    model,
+                    optimizer,
+                    step,
+                    input_tokens,
+                    target_token_count,
+                    config,
+                    examples,
+                    tokenizer,
+                    history,
+                )
+                manifest["checkpoints"].append(saved)
+                manifest["training"].update(
+                    {
+                        "steps": step,
+                        "examples": examples_seen,
+                        "input_tokens": input_tokens,
+                        "target_tokens": target_token_count,
+                        "seconds": round(time.monotonic() - train_started, 2),
+                        "tokens_per_second": round(
+                            input_tokens
+                            / max(1e-9, time.monotonic() - train_started),
+                            1,
+                        ),
+                    }
+                )
+                write_manifest(manifest_path, manifest)
+
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.monotonic() - train_started
+    except BaseException as error:
+        manifest["status"] = "failed"
+        manifest["error"] = f"{type(error).__name__}: {error}"
+        manifest["training"].update(
+            {
+                "steps": step,
+                "examples": examples_seen,
+                "input_tokens": input_tokens,
+                "target_tokens": target_token_count,
+                "seconds": round(time.monotonic() - train_started, 2),
+            }
+        )
+        write_manifest(manifest_path, manifest)
+        raise
+
+    validation = evaluate(
+        model,
+        examples,
+        tokenizer,
+        device,
+        config.eval_batch_size,
+        config.eval_batches * config.eval_batch_size,
+        config.typed_share,
+        autocast_kwargs,
+    )
+    history.append(
+        {
+            "step": step,
+            "seconds": round(elapsed, 2),
+            "validation": validation,
+        }
+    )
+    final = save_checkpoint(
+        final_path,
+        model,
+        optimizer,
+        step,
+        input_tokens,
+        target_token_count,
+        config,
+        examples,
+        tokenizer,
+        history,
+    )
+    manifest["checkpoints"].append(final)
+    peak_memory = (
+        torch.cuda.max_memory_allocated() if device.type == "cuda" else None
+    )
+    peak_reserved = (
+        torch.cuda.max_memory_reserved() if device.type == "cuda" else None
+    )
+    manifest["status"] = "finished"
+    manifest["finished_at"] = datetime.now(timezone.utc).isoformat(
+        timespec="seconds"
+    )
+    manifest["training"].update(
+        {
+            "steps": step,
+            "examples": examples_seen,
+            "input_tokens": input_tokens,
+            "target_tokens": target_token_count,
+            "seconds": round(elapsed, 2),
+            "tokens_per_second": round(input_tokens / max(1e-9, elapsed), 1),
+            "peak_memory_bytes": peak_memory,
+            "peak_memory_reserved_bytes": peak_reserved,
+            "final_train_loss": (
+                sum(recent) / len(recent) if recent else None
+            ),
+            "final_validation": validation,
+            "history": history,
+        }
+    )
+    write_manifest(manifest_path, manifest)
+
+    print(
+        f"finished {step:,} steps, {input_tokens:,} input tokens, "
+        f"{target_token_count:,} target tokens in {elapsed:,.0f}s"
+    )
+    print(
+        f"  {input_tokens / max(1e-9, elapsed):,.0f} tokens/s; "
+        f"final train loss {sum(recent) / len(recent) if recent else float('nan'):.4f}; "
+        f"validation next {validation['next']}"
+    )
+    print(f"  checkpoints: {final['path']}")
+    print(f"  manifest: {manifest_path}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    config = apply_overrides(load_run_config(args.config), args)
+    return run(config, args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
