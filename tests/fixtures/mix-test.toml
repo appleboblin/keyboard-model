@@ -1,0 +1,30 @@
+name = "test-mix"
+seed = 1234
+
+[tokenizer]
+vocab_size = 256
+sample_bytes = 1000000
+
+[[source]]
+name = "web"
+kind = "jsonl"
+path = "web.jsonl"
+licence = "CC0-1.0"
+attribution = "keyboard-model test fixture"
+tokens = 300
+repeat = 1
+clean = "web"
+english = false
+min_chars = 0
+
+[[source]]
+name = "chat"
+kind = "jsonl"
+path = "chat.jsonl"
+licence = "CC0-1.0"
+attribution = "keyboard-model test fixture"
+tokens = 120
+repeat = 2
+clean = "irc"
+english = true
+min_chars = 0

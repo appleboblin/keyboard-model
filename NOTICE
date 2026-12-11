@@ -1,0 +1,56 @@
+# NOTICE
+
+`keyboard-model` is Apache-2.0 (see `LICENSE`). The training data keeps its
+own licence; this file lists the sources used by the mix configs in
+`configs/`, with the attribution each licence asks for. The revisions below
+are the Hugging Face dataset commits pinned in those configs.
+
+## FineWeb-Edu
+
+- Source: `HuggingFaceFW/fineweb-edu`, revision
+  `87f09149ef4734204d70ed1d046ddc9ca3f2b8f9`, config `sample-10BT`.
+- Licence: ODC-By 1.0 (dataset card), subject to Common Crawl's terms.
+- Attribution: FineWeb-Edu, HuggingFaceFW,
+  https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu
+
+## The Common Pile v0.1: Ubuntu IRC (filtered)
+
+- Source: `common-pile/ubuntu_irc_filtered`, revision
+  `84f88c986584f11d672befab542fa4d5123f3e8f`.
+- Licence: each document's metadata says "Public Domain".
+- Attribution: The Common Pile v0.1, Ubuntu IRC,
+  https://huggingface.co/datasets/common-pile/ubuntu_irc_filtered
+- Note: this is the only source in the mix whose public-domain basis is the
+  Common Pile's own statement. The Common Pile paper describes the Ubuntu IRC
+  logs as "released into public domain"; I found no separate public-domain
+  statement from Ubuntu or the IRC Council.
+- Citation: Kandpal et al., "The Common Pile v0.1: An 8TB Dataset of Public
+  Domain and Openly Licensed Text", 2025, https://arxiv.org/abs/2506.05209
+
+## The Common Pile v0.1: Creative Commons YouTube (filtered)
+
+- Source: `common-pile/youtube_filtered`, revision
+  `dff8c8a54e98bce64c2e7ce9a8466c144c1cddd6`.
+- Licence: CC BY 4.0, per document.
+- Attribution: The Common Pile v0.1, Creative Commons YouTube,
+  https://huggingface.co/datasets/common-pile/youtube_filtered
+- The source is a hand-curated set of CC BY YouTube channels transcribed with
+  Whisper. Where the source gives one, each exported document carries its video
+  URL in its `attribution` field.
+- Citation: as for the Common Pile above.
+
+## OpenAssistant OASST1
+
+- Source: `OpenAssistant/oasst1`, revision
+  `fdf72ae0827c1cda404aff25b6603abec9e3399b`.
+- Licence: Apache-2.0.
+- Attribution: OpenAssistant OASST1,
+  https://huggingface.co/datasets/OpenAssistant/oasst1
+
+## OpenAssistant OASST2
+
+- Source: `OpenAssistant/oasst2`, revision
+  `179dd21fc55192153d94adb0e0ce8f69e222bf75`.
+- Licence: Apache-2.0.
+- Attribution: OpenAssistant OASST2,
+  https://huggingface.co/datasets/OpenAssistant/oasst2
