@@ -112,3 +112,19 @@ def test_transcript_drops_non_english():
         )
         is not None
     )
+
+
+def test_transcript_drops_placeholder_lines():
+    source = make_source(clean="transcript", min_chars=0)
+    text = (
+        "This is a normal English sentence that stays in the transcript. "
+        "It has enough words to look like speech.\n"
+        "Call us at <PHONE_NUMBER> for the offer.\n"
+        "This second normal sentence also stays in the transcript."
+    )
+    cleaned = clean_document(text, source)
+    assert cleaned is not None
+    assert "<PHONE_NUMBER>" not in cleaned
+    assert "Call us" not in cleaned
+    assert "This is a normal English sentence" in cleaned
+    assert "This second normal sentence" in cleaned

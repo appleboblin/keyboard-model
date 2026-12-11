@@ -173,6 +173,9 @@ def _clean_transcript(text: str) -> str | None:
         return None
     lines = []
     for line in text.split("\n"):
+        if PLACEHOLDER_RE.search(line):
+            # <PHONE_NUMBER> and similar markers must never be learned.
+            continue
         line = _remove_pii(line)
         if line and looks_english(line):
             lines.append(line)
