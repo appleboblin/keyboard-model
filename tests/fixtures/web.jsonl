@@ -1,0 +1,5 @@
+{"text": "The quick brown fox jumps over the lazy dog. This sentence is here so the fixture has enough text for the web cleaner and for a tokenizer sample. It also has two identical lines.\nThis line is repeated.\nThis line is repeated.\n\nThe paragraph continues with ordinary English prose and punctuation: commas, full stops, and a question?"}
+{"text": "Learning to type on a phone is mostly about practice. Short messages are common, and people often leave out a word or two. The keyboard should finish a half-typed word and fix small mistakes without changing what the person meant."}
+{"text": "A visitor can read this page at https://example.com/guide or write to help@example.org for more information. The rest of the paragraph stays and keeps its casing.\nThe rest of the paragraph stays and keeps its casing."}
+{"text": "A short alphabet sentence: the quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. Sphinx of black quartz, judge my vow. How vexingly quick daft zebras jump!"}
+{"text": "This document contains a PII placeholder such as <EMAIL_ADDRESS> and must be dropped before it reaches a shard."}

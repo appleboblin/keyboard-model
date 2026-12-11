@@ -1,0 +1,94 @@
+# Mix A, 30% informal text.  Spec: docs/ml/CHAT_DATA.md section 3
+# (appleboblin/zhuyin-keyboard).  Only sources that have an official,
+# streamable Hugging Face dataset with a pinned revision are used.
+#
+# Topical-Chat, Taskmaster-1, Tatoeba and Common Voice are left out of this
+# build: Topical-Chat has no official HF dataset (only re-uploads),
+# Taskmaster-1's HF copy is a dataset script that fetches unpinned files from
+# GitHub's master branch, and Tatoeba and Common Voice are published outside
+# Hugging Face.  They are not replaced by lookalike datasets.
+#
+# tokens = output tokens for this source, including repeat.
+# repeat = how many times each sampled document is written.
+# The 10% config differs only in these numbers.
+
+name = "mix-a-30"
+seed = 20261211
+
+[tokenizer]
+vocab_size = 16000
+sample_bytes = 100000000
+
+[[source]]
+name = "fineweb-edu"
+kind = "hf"
+id = "HuggingFaceFW/fineweb-edu"
+revision = "87f09149ef4734204d70ed1d046ddc9ca3f2b8f9"
+config = "sample-10BT"
+split = "train"
+text_field = "text"
+licence = "ODC-By 1.0"
+attribution = "FineWeb-Edu, HuggingFaceFW, https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu"
+tokens = 1050000000
+repeat = 1
+clean = "web"
+english = false
+min_chars = 200
+
+[[source]]
+name = "ubuntu-irc"
+kind = "hf-json-gz"
+id = "common-pile/ubuntu_irc_filtered"
+revision = "84f88c986584f11d672befab542fa4d5123f3e8f"
+files = "ubuntu-chat-dolma-*.json.gz"
+licence = "Public Domain (as stated per document by the Common Pile)"
+attribution = "Common Pile v0.1 Ubuntu IRC, https://huggingface.co/datasets/common-pile/ubuntu_irc_filtered"
+tokens = 200000000
+repeat = 1
+clean = "irc"
+english = true
+min_chars = 40
+
+[[source]]
+name = "youtube"
+kind = "hf-json-gz"
+id = "common-pile/youtube_filtered"
+revision = "dff8c8a54e98bce64c2e7ce9a8466c144c1cddd6"
+files = "youtube-commons-*.json.gz"
+licence = "CC BY 4.0"
+attribution = "Common Pile v0.1 Creative Commons YouTube, https://huggingface.co/datasets/common-pile/youtube_filtered"
+tokens = 180000000
+repeat = 1
+clean = "transcript"
+english = true
+min_chars = 100
+
+[[source]]
+name = "oasst1"
+kind = "hf-oasst"
+id = "OpenAssistant/oasst1"
+revision = "fdf72ae0827c1cda404aff25b6603abec9e3399b"
+config = "default"
+split = "train"
+licence = "Apache-2.0"
+attribution = "OpenAssistant OASST1, https://huggingface.co/datasets/OpenAssistant/oasst1"
+tokens = 8000000
+repeat = 2
+clean = "oasst"
+english = false
+min_chars = 40
+
+[[source]]
+name = "oasst2"
+kind = "hf-oasst"
+id = "OpenAssistant/oasst2"
+revision = "179dd21fc55192153d94adb0e0ce8f69e222bf75"
+config = "default"
+split = "train"
+licence = "Apache-2.0"
+attribution = "OpenAssistant OASST2, https://huggingface.co/datasets/OpenAssistant/oasst2"
+tokens = 32000000
+repeat = 2
+clean = "oasst"
+english = false
+min_chars = 40
