@@ -362,5 +362,30 @@ class KeyboardModel(nn.Module):
             )
         return logits, loss
 
+    def labelled_logprobs(
+        self,
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        tap_ids: torch.Tensor | None = None,
+        tap_weights: torch.Tensor | None = None,
+        tap_positions: torch.Tensor | None = None,
+        tap_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Each row's total log probability of its labelled tokens: for a
+        word with its end token, the log probability of that whole word."""
+        hidden = self.model(
+            input_ids,
+            tap_ids=tap_ids,
+            tap_weights=tap_weights,
+            tap_positions=tap_positions,
+            tap_mask=tap_mask,
+        )
+        targets = labels[:, 1:]
+        keep = targets != -100
+        logprobs = self.lm_head(hidden[:, :-1][keep]).float().log_softmax(-1)
+        picked = logprobs.gather(1, targets[keep].unsqueeze(1)).squeeze(1)
+        rows = keep.nonzero()[:, 0]
+        return torch.zeros(input_ids.shape[0], device=picked.device).index_add(0, rows, picked)
+
     def parameter_count(self) -> int:
         return sum(parameter.numel() for parameter in self.parameters())
