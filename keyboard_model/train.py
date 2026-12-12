@@ -16,9 +16,11 @@ import argparse
 import json
 import math
 import os
+import queue
 import random
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -261,6 +263,43 @@ def tap_settings(config: Any) -> dict[str, Any]:
     }
 
 
+class BatchPrefetcher:
+    """Builds the next batches on a CPU thread while the GPU trains on the
+    current one. Batches come out in the order ``make`` builds them, so a
+    seeded sampler gives the same batches as building them inline."""
+
+    def __init__(self, make: Any, depth: int = 2) -> None:
+        self._queue: queue.Queue = queue.Queue(maxsize=depth)
+        self._stop = threading.Event()
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(target=self._run, args=(make,), daemon=True)
+        self._thread.start()
+
+    def _run(self, make: Any) -> None:
+        try:
+            while not self._stop.is_set():
+                item = make()
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(item, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as error:  # handed to the training thread
+            self._error = error
+            self._queue.put(None)
+
+    def next(self) -> Any:
+        item = self._queue.get()
+        if item is None:
+            raise RuntimeError("building a training batch failed") from self._error
+        return item
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+
 def collate(
     examples: Sequence[TrainingExample], pad_id: int
 ) -> dict[str, torch.Tensor]:
@@ -386,6 +425,7 @@ def evaluate(
                     tap_positions=batch["tap_positions"],
                     tap_mask=batch["tap_mask"],
                     labels=batch["labels"],
+                    return_logits=False,
                 )
             assert loss is not None
             tokens = target_tokens(batch["labels"])
@@ -639,6 +679,12 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         f"batch {config.batch_size}, typed share {config.typed_share:.2f}"
     )
 
+    def make_batch() -> dict[str, torch.Tensor]:
+        specs = sampler.batch(config.batch_size)
+        items = [examples.example(tokenizer, word, prefix) for word, prefix in specs]
+        return collate(items, tokenizer.pad_id)
+
+    prefetcher = BatchPrefetcher(make_batch)
     try:
         while True:
             elapsed = time.monotonic() - train_started
@@ -659,12 +705,8 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             for group in optimizer.param_groups:
                 group["lr"] = rate
 
-            specs = sampler.batch(config.batch_size)
-            items = [
-                examples.example(tokenizer, word, prefix)
-                for word, prefix in specs
-            ]
-            batch = to_device(collate(items, tokenizer.pad_id), device)
+            cpu_batch = prefetcher.next()
+            batch = to_device(cpu_batch, device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(**autocast_kwargs):
                 _, loss = model(
@@ -674,6 +716,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                     tap_positions=batch["tap_positions"],
                     tap_mask=batch["tap_mask"],
                     labels=batch["labels"],
+                    return_logits=False,
                 )
             assert loss is not None
             if not torch.isfinite(loss):
@@ -687,10 +730,10 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             recent.append(value)
             if len(recent) > 100:
                 recent.pop(0)
-            tokens_here = int(batch["lengths"].sum())
+            tokens_here = int(cpu_batch["lengths"].sum())
             input_tokens += tokens_here
-            target_token_count += target_tokens(batch["labels"])
-            examples_seen += len(items)
+            target_token_count += target_tokens(cpu_batch["labels"])
+            examples_seen += len(cpu_batch["lengths"])
             window_loss += value
             window_steps += 1
             window_tokens += tokens_here
@@ -780,7 +823,9 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         if device.type == "cuda":
             torch.cuda.synchronize()
         elapsed = time.monotonic() - train_started
+        prefetcher.close()
     except BaseException as error:
+        prefetcher.close()
         manifest["status"] = "failed"
         manifest["error"] = f"{type(error).__name__}: {error}"
         manifest["training"].update(

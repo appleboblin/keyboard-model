@@ -330,8 +330,16 @@ class KeyboardModel(nn.Module):
         tap_positions: torch.Tensor | None = None,
         tap_mask: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Return ``(logits, loss)``; the loss covers the shifted labels."""
+        return_logits: bool = True,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Return ``(logits, loss)``; the loss covers the shifted labels.
+
+        With ``return_logits=False`` and labels, the output layer runs only
+        where a label is set (the word, a few tokens per example) instead of
+        at every position, and the logits come back as ``None``. The loss is
+        the same; training uses it because the output layer is most of the
+        work.
+        """
         hidden = self.model(
             input_ids,
             tap_ids=tap_ids,
@@ -339,6 +347,11 @@ class KeyboardModel(nn.Module):
             tap_positions=tap_positions,
             tap_mask=tap_mask,
         )
+        if labels is not None and not return_logits:
+            targets = labels[:, 1:]
+            keep = targets != -100
+            picked = self.lm_head(hidden[:, :-1][keep])
+            return None, F.cross_entropy(picked, targets[keep])
         logits = self.lm_head(hidden)
         loss = None
         if labels is not None:
