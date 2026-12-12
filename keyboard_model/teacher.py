@@ -89,8 +89,11 @@ def teacher_probabilities(
     """
     encoded = hf_tokenizer(list(contexts), return_tensors="pt", padding=True).to(device)
     autocast = torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda")
+    # Left padding: number each row's real tokens from 0, so a context gets
+    # the same positions whatever it is batched with.
+    prompt_positions = (encoded["attention_mask"].cumsum(-1) - 1).clamp_min(0)
     with autocast:
-        out = model(**encoded, use_cache=True)
+        out = model(**encoded, position_ids=prompt_positions, use_cache=True)
     probs = out.logits[:, -1].float().softmax(-1)[:, word_ids]
     first, indices = probs.topk(top, dim=-1)
     if continues is None:
@@ -99,7 +102,7 @@ def teacher_probabilities(
     cache = out.past_key_values
     cache.batch_repeat_interleave(top)
     mask = encoded["attention_mask"].repeat_interleave(top, dim=0)
-    positions = mask.sum(-1, keepdim=True)  # left padding: the next real position
+    positions = mask.sum(-1, keepdim=True)  # the position after the row's last real token
     mask = torch.cat([mask, torch.ones_like(mask[:, :1])], dim=-1)
     with autocast:
         step = model(

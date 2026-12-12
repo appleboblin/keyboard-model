@@ -800,11 +800,11 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                         (groups * extra["probs"].shape[1],), float("-inf"), device=device
                     ).index_copy(0, extra["slots"], word_logprobs).view(groups, -1)
                     distill = teacher_loss(student, extra["probs"])
-                    # The normal loss is a mean over every labelled token. Each
-                    # teacher context is weighted like one whole word's loss
-                    # (its few tokens summed), not like the whole batch.
-                    labelled = (batch["labels"][:, 1:] != IGNORE_INDEX).sum()
-                    total = loss + config.teacher_weight * distill * groups / labelled
+                    # The normal loss is a mean over every labelled token, so an
+                    # average example carries 1/rows of it. Each teacher context
+                    # is weighted like one average example, not the whole batch.
+                    rows = batch["labels"].shape[0]
+                    total = loss + config.teacher_weight * distill * groups / rows
             if not torch.isfinite(total):
                 raise RuntimeError(f"non-finite loss at step {step}: {total.item()}")
             total.backward()

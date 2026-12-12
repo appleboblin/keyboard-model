@@ -161,3 +161,43 @@ def test_training_with_the_teacher_logs_its_loss(cached, trained, tmp_path):  # 
     assert manifest["config"]["resolved"]["teacher"]["cache_sha256"] == cached.built["cache_sha256"]
     teacher_losses = [entry.get("teacher_loss") for entry in manifest["training"]["history"]]
     assert any(value is not None and value > 0 for value in teacher_losses)
+
+
+def test_a_contexts_probabilities_dont_depend_on_what_it_is_batched_with():
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from keyboard_model.teacher import teacher_probabilities
+
+    class PieceTokenizer:
+        """Each character is a token; pads on the left like the real run."""
+
+        pad_token_id = 0
+
+        def __call__(self, texts, return_tensors, padding):
+            longest = max(len(text) for text in texts)
+            ids = [[0] * (longest - len(text)) + [ord(c) % 60 + 4 for c in text] for text in texts]
+            mask = [[0] * (longest - len(text)) + [1] * len(text) for text in texts]
+            return _Encoded(input_ids=torch.tensor(ids), attention_mask=torch.tensor(mask))
+
+    torch.manual_seed(0)
+    config = LlamaConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64, initializer_range=1.0,
+    )
+    model = LlamaForCausalLM(config).eval()
+    word_ids = torch.arange(10, 30)
+    continues = torch.zeros(64, dtype=torch.bool)
+    continues[40:50] = True
+    device = torch.device("cpu")
+    with torch.no_grad():
+        alone_ids, alone = teacher_probabilities(model, PieceTokenizer(), ["ab"], word_ids, device, 4, continues)
+        both_ids, both = teacher_probabilities(
+            model, PieceTokenizer(), ["ab", "a much longer context here"], word_ids, device, 4, continues
+        )
+    assert both_ids[0].tolist() == alone_ids[0].tolist()
+    assert torch.allclose(both[0], alone[0], atol=1e-5)
+
+
+class _Encoded(dict):
+    def to(self, device):
+        return _Encoded({key: value.to(device) for key, value in self.items()})
