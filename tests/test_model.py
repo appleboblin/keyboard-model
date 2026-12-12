@@ -165,3 +165,15 @@ def test_float32_on_the_gpu_matches_the_cpu():
         on_cpu, _ = model(input_ids)
         on_gpu, _ = model.cuda()(input_ids.cuda())
     assert torch.allclose(on_gpu.cpu(), on_cpu, atol=1e-3)
+
+
+def test_the_output_layer_on_labelled_positions_gives_the_same_loss():
+    model = KeyboardModel(tiny_config())
+    input_ids = torch.randint(0, 64, (3, 9))
+    labels = torch.full_like(input_ids, -100)
+    labels[:, -3:] = input_ids[:, -3:]
+    labels[1, -3] = -100  # rows can have different numbers of labels
+    logits, full = model(input_ids, labels=labels)
+    none, picked = model(input_ids, labels=labels, return_logits=False)
+    assert none is None
+    assert torch.allclose(full, picked, atol=1e-6)
