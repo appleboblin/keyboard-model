@@ -41,6 +41,7 @@ from .data import (
 )
 from .manifest import sha256_file, write_manifest
 from .model import KeyboardModel, ModelConfig
+from .teacher import cache_record, candidate_rows, load_teacher_cache, teacher_loss
 from .taps import load_layout, load_tap_config
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -79,6 +80,9 @@ class RunConfig:
     raw: dict[str, Any]
     path: Path
     sha256: str
+    teacher_path: Path | None = None
+    teacher_weight: float = 1.0
+    teacher_share: float = 0.25
 
 
 def _section(raw: dict[str, Any], name: str) -> dict[str, Any]:
@@ -104,6 +108,7 @@ def load_run_config(path: str | Path) -> RunConfig:
     data_cfg = _section(raw, "data")
     taps_cfg = _section(raw, "taps")
     train = _section(raw, "training")
+    teacher_cfg = _section(raw, "teacher")
 
     def resolved(value: str) -> Path:
         candidate = Path(value)
@@ -148,6 +153,9 @@ def load_run_config(path: str | Path) -> RunConfig:
         raw=raw,
         path=path,
         sha256=sha256_file(path),
+        teacher_path=resolved(str(teacher_cfg["path"])) if teacher_cfg.get("path") else None,
+        teacher_weight=float(teacher_cfg.get("weight", 1.0)),
+        teacher_share=float(teacher_cfg.get("share", 0.25)),
     )
 
 
@@ -168,6 +176,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--log-every", type=int, default=None)
     parser.add_argument("--eval-every", type=int, default=None)
     parser.add_argument("--checkpoint-every", type=int, default=None)
+    parser.add_argument(
+        "--teacher", type=Path, default=None,
+        help="a teacher cache from keyboard_model.teacher, for next-word examples",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -207,6 +219,8 @@ def apply_overrides(config: RunConfig, args: argparse.Namespace) -> RunConfig:
         values["eval_every"] = args.eval_every
     if args.checkpoint_every is not None:
         values["checkpoint_every"] = args.checkpoint_every
+    if getattr(args, "teacher", None) is not None:
+        values["teacher_path"] = resolved(args.teacher)
     return RunConfig(**values)
 
 
@@ -543,6 +557,18 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     if args.dry_run:
         print(json.dumps(examples.stats, indent=2, sort_keys=True))
         return 0
+    teacher = None
+    if config.teacher_path is not None:
+        if not 0 < config.teacher_share <= 1 or config.teacher_weight < 0:
+            raise ValueError("teacher.share must be in (0, 1] and teacher.weight not negative")
+        teacher = load_teacher_cache(
+            config.teacher_path,
+            examples,
+            cache_record(
+                config.data_path, tokenizer, config.seed, config.context_tokens,
+                config.max_taps, config.max_target_tokens, config.val_fraction,
+            ),
+        )
     if len(examples.next_pool) == 0 or len(examples.typed_pool) == 0:
         raise RuntimeError("the build produced no training examples")
 
@@ -611,6 +637,14 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 "max_steps": config.max_steps,
                 "dtype": effective_dtype,
                 "dtype_requested": config.dtype,
+                "teacher": None if teacher is None else {
+                    "path": str(config.teacher_path),
+                    "cache_sha256": teacher.sha256,
+                    "contexts": len(teacher.rows),
+                    "top": teacher.top,
+                    "weight": config.teacher_weight,
+                    "share": config.teacher_share,
+                },
             },
         },
         "data": examples.stats,
@@ -678,6 +712,8 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     window_loss = 0.0
     window_steps = 0
     window_tokens = 0
+    window_distill = 0.0
+    window_distill_steps = 0
 
     print(
         f"{config.name}: {model.parameter_count():,} parameters on {manifest['device']['name']}"
@@ -688,10 +724,34 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         f"batch {config.batch_size}, typed share {config.typed_share:.2f}"
     )
 
-    def make_batch() -> dict[str, torch.Tensor]:
+    # Only the prefetch thread draws from this, so batches stay reproducible.
+    teacher_rng = np.random.default_rng(config.seed + 1)
+
+    def make_batch() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
         specs = sampler.batch(config.batch_size)
         items = [examples.example(tokenizer, word, prefix) for word, prefix in specs]
-        return collate(items, tokenizer.pad_id)
+        extra = None
+        if teacher is not None:
+            rows: list[TrainingExample] = []
+            slots: list[int] = []
+            probs: list[np.ndarray] = []
+            for word, prefix in specs:
+                if prefix is not None or teacher_rng.random() >= config.teacher_share:
+                    continue
+                found = teacher.candidates(word)
+                if found is None:
+                    continue
+                spelled, word_probs = found
+                for slot, row in enumerate(candidate_rows(examples, tokenizer, word, spelled)):
+                    if row is not None:
+                        rows.append(row)
+                        slots.append(len(probs) * teacher.top + slot)
+                probs.append(word_probs)
+            if rows:
+                extra = collate(rows, tokenizer.pad_id)
+                extra["slots"] = torch.tensor(slots, dtype=torch.long)
+                extra["probs"] = torch.tensor(np.stack(probs), dtype=torch.float32)
+        return collate(items, tokenizer.pad_id), extra
 
     prefetcher = BatchPrefetcher(make_batch)
     try:
@@ -714,7 +774,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             for group in optimizer.param_groups:
                 group["lr"] = rate
 
-            cpu_batch = prefetcher.next()
+            cpu_batch, cpu_extra = prefetcher.next()
             batch = to_device(cpu_batch, device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(**autocast_kwargs):
@@ -727,10 +787,27 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                     labels=batch["labels"],
                     return_logits=False,
                 )
-            assert loss is not None
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"non-finite loss at step {step}: {loss.item()}")
-            loss.backward()
+                assert loss is not None
+                total = loss
+                distill = None
+                if cpu_extra is not None:
+                    extra = to_device(cpu_extra, device)
+                    word_logprobs = model.labelled_logprobs(
+                        extra["input_ids"], extra["labels"],
+                    )
+                    groups = extra["probs"].shape[0]
+                    student = torch.full(
+                        (groups * extra["probs"].shape[1],), float("-inf"), device=device
+                    ).index_copy(0, extra["slots"], word_logprobs).view(groups, -1)
+                    distill = teacher_loss(student, extra["probs"])
+                    # The normal loss is a mean over every labelled token, so an
+                    # average example carries 1/rows of it. Each teacher context
+                    # is weighted like one average example, not the whole batch.
+                    rows = batch["labels"].shape[0]
+                    total = loss + config.teacher_weight * distill * groups / rows
+            if not torch.isfinite(total):
+                raise RuntimeError(f"non-finite loss at step {step}: {total.item()}")
+            total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), config.grad_clip)
             optimizer.step()
 
@@ -745,6 +822,9 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             examples_seen += len(cpu_batch["lengths"])
             window_loss += value
             window_steps += 1
+            if distill is not None:
+                window_distill += float(distill.detach())
+                window_distill_steps += 1
             window_tokens += tokens_here
 
             now = time.monotonic()
@@ -752,9 +832,13 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 elapsed_now = now - train_started
                 mean_loss = window_loss / max(1, window_steps)
                 rate_now = window_tokens / max(1e-9, now - last_log)
+                mean_distill = (
+                    window_distill / window_distill_steps if window_distill_steps else None
+                )
                 print(
                     f"  step {step:,}  loss {mean_loss:.4f}  lr {rate:.2e}  "
-                    f"{rate_now:,.0f} tok/s  {elapsed_now:,.0f}s",
+                    + (f"teacher {mean_distill:.4f}  " if mean_distill is not None else "")
+                    + f"{rate_now:,.0f} tok/s  {elapsed_now:,.0f}s",
                     flush=True,
                 )
                 history.append(
@@ -762,6 +846,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                         "step": step,
                         "seconds": round(elapsed_now, 2),
                         "train_loss": mean_loss,
+                        "teacher_loss": mean_distill,
                         "learning_rate": rate,
                         "tokens_per_second": round(rate_now, 1),
                     }
@@ -769,6 +854,8 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 window_loss = 0.0
                 window_steps = 0
                 window_tokens = 0
+                window_distill = 0.0
+                window_distill_steps = 0
                 last_log = now
 
             if config.eval_every and step % config.eval_every == 0:

@@ -87,3 +87,16 @@ PyTorch runs on AMD GPUs through ROCm. The flake pins a nixpkgs release whose RO
 Training uses bfloat16. On the RX 7900 XTX with PyTorch 2.14, ROCm's memory-efficient attention kernel gives wrong results in float32, so the model leaves that kernel out for float32 on the GPU; `tests/test_model.py` checks this when a GPU is present.
 
 The evaluation scores a run on 1,000 words from its own held-out documents (default). It reports how often the right word is the first suggestion or in the first three, for the next word with no taps; for the whole word tapped at each sloppiness level; and for only the first half of the word tapped. Suggestions are whole words from a small beam search, and matching ignores case because taps carry none. It also times the run's GGUF with `llama-bench` on this machine's CPU, as a 40-token prompt plus a 3-piece word; that compares models, it isn't a phone measurement. llama.cpp is timed with batches of 16 tokens, because from 32 up this build hands short prompts to BLAS, which is about 80 times slower; the phone build needs the same care.
+
+### Learning from a bigger model
+
+A run can also learn next words from SmolLM2-135M (Apache-2.0), a model about four times larger. Its guesses are worked out once for a data build and saved next to it, so training doesn't run SmolLM2:
+
+```sh
+# About 45 minutes on the GPU for 2 million contexts.
+python -m keyboard_model.teacher --data data/open-10 --output data/open-10/teacher
+
+python -m keyboard_model.train --run runs/with-teacher --data data/open-10 --teacher data/open-10/teacher
+```
+
+For a sample of next-word contexts from the training documents, the cache holds SmolLM2's 8 likeliest whole words and how likely each is. A word counts only if it is one SmolLM2 piece that our tokenizer can spell and that SmolLM2 thinks ends there; that check costs one extra step per guess. In training, a quarter of next-word examples (`[teacher] share`) also score those 8 words with our model, and the loss gains a KL term between the two models' probabilities for them, plus "any other word", with each context weighted like one average training example. Nothing is stretched to sum to 1, so where SmolLM2 is unsure it pulls only a little. The cache records the data, tokenizer and split it was built for, and training refuses one that doesn't match, or one that holds held-out words.
