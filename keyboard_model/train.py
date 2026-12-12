@@ -275,29 +275,38 @@ class BatchPrefetcher:
         self._thread = threading.Thread(target=self._run, args=(make,), daemon=True)
         self._thread.start()
 
+    def _put(self, item: Any) -> None:
+        # Never block for good: give up once the training loop has closed us.
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
     def _run(self, make: Any) -> None:
         try:
             while not self._stop.is_set():
-                item = make()
-                while not self._stop.is_set():
-                    try:
-                        self._queue.put(item, timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                self._put(make())
         except BaseException as error:  # handed to the training thread
             self._error = error
-            self._queue.put(None)
+            self._put(None)
 
     def next(self) -> Any:
         item = self._queue.get()
         if item is None:
-            raise RuntimeError("building a training batch failed") from self._error
+            assert self._error is not None
+            raise self._error  # the builder's own error, so the manifest names it
         return item
 
-    def close(self) -> None:
+    def close(self, check: bool = True) -> None:
+        """Stop the thread. With ``check``, raise the builder's error even if
+        the loop ended before reaching the failed batch: a failed build is a
+        data bug, not something to hide behind a finished run."""
         self._stop.set()
         self._thread.join(timeout=5)
+        if check and self._error is not None:
+            raise self._error
 
 
 def collate(
@@ -825,7 +834,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         elapsed = time.monotonic() - train_started
         prefetcher.close()
     except BaseException as error:
-        prefetcher.close()
+        prefetcher.close(check=False)
         manifest["status"] = "failed"
         manifest["error"] = f"{type(error).__name__}: {error}"
         manifest["training"].update(
