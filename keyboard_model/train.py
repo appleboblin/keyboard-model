@@ -81,7 +81,7 @@ class RunConfig:
     path: Path
     sha256: str
     teacher_path: Path | None = None
-    teacher_weight: float = 0.5
+    teacher_weight: float = 1.0
     teacher_share: float = 0.25
 
 
@@ -154,7 +154,7 @@ def load_run_config(path: str | Path) -> RunConfig:
         path=path,
         sha256=sha256_file(path),
         teacher_path=resolved(str(teacher_cfg["path"])) if teacher_cfg.get("path") else None,
-        teacher_weight=float(teacher_cfg.get("weight", 0.5)),
+        teacher_weight=float(teacher_cfg.get("weight", 1.0)),
         teacher_share=float(teacher_cfg.get("share", 0.25)),
     )
 
@@ -800,7 +800,11 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                         (groups * extra["probs"].shape[1],), float("-inf"), device=device
                     ).index_copy(0, extra["slots"], word_logprobs).view(groups, -1)
                     distill = teacher_loss(student, extra["probs"])
-                    total = loss + config.teacher_weight * distill
+                    # The normal loss is a mean over every labelled token. Each
+                    # teacher context is weighted like one whole word's loss
+                    # (its few tokens summed), not like the whole batch.
+                    labelled = (batch["labels"][:, 1:] != IGNORE_INDEX).sum()
+                    total = loss + config.teacher_weight * distill * groups / labelled
             if not torch.isfinite(total):
                 raise RuntimeError(f"non-finite loss at step {step}: {total.item()}")
             total.backward()
