@@ -26,6 +26,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 
 from .manifest import read_manifest, sha256_file
+from .sample import text_hash
 from .taps import (
     Layout,
     TapConfig,
@@ -36,6 +37,7 @@ from .taps import (
 )
 
 IGNORE_INDEX = -100
+SPLIT_RULE = "text-hash"
 
 
 @dataclass(frozen=True)
@@ -277,6 +279,20 @@ def _trim_context(text: str, max_chars: int) -> str:
     return window[boundary + 1 :] if boundary >= 0 else window
 
 
+def _is_validation(text: str, val_every: int) -> bool:
+    """Whether a document is held out, chosen by its content.
+
+    The position in the build would not do: a source with ``repeat > 1``
+    writes each copy as its own record, so some copies of one document would
+    land in validation and the rest in training (issue #17).  Identical text
+    always gives the same hash, so every copy lands on the same side.
+    """
+    if not val_every:
+        return False
+    digest = text_hash(text)
+    return int.from_bytes(digest[:8], "big") % val_every == 0
+
+
 def build_examples(
     data_dir: str | Path,
     tokenizer: TokenizerInfo,
@@ -321,7 +337,7 @@ def build_examples(
     documents_iter = _read_documents(data_dir)
     for doc_index, _record, text in documents_iter:
         documents += 1
-        validation = bool(val_every and doc_index % val_every == 0)
+        validation = _is_validation(text, val_every)
         simulation = simulate_text(
             text, layout, tap_config, seed=seed + doc_index
         )
@@ -427,6 +443,7 @@ def build_examples(
         "max_taps": max_taps,
         "max_target_tokens": max_target_tokens,
         "val_fraction": val_fraction,
+        "split_rule": SPLIT_RULE,
         "words": words,
         "skipped_words": skipped,
         "taps": total_taps,

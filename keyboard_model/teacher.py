@@ -31,7 +31,15 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .data import IGNORE_INDEX, Examples, TokenizerInfo, TrainingExample, build_examples, load_tokenizer
+from .data import (
+    IGNORE_INDEX,
+    SPLIT_RULE,
+    Examples,
+    TokenizerInfo,
+    TrainingExample,
+    build_examples,
+    load_tokenizer,
+)
 from .manifest import sha256_file, write_manifest
 from .taps import WORD_RE, load_layout, load_tap_config
 
@@ -258,6 +266,7 @@ def cache_record(
     return {
         "data_manifest_sha256": sha256_file(data_path / "manifest.json"),
         "tokenizer_sha256": tokenizer.model_sha256,
+        "split_rule": SPLIT_RULE,
         "split_seed": seed,
         "context_tokens": context_tokens,
         "max_taps": max_taps,

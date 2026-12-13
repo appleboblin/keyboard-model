@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shutil
 from types import SimpleNamespace
 
 import numpy as np
@@ -141,6 +142,17 @@ def test_a_cache_for_other_settings_is_refused(cached):
     other = dict(cached.record, context_tokens=cached.record["context_tokens"] + 1)
     with pytest.raises(RuntimeError, match="context_tokens"):
         load_teacher_cache(cached.output, cached.loaded.examples, other)
+
+
+def test_a_cache_built_before_the_content_split_is_refused(cached, tmp_path):
+    old = tmp_path / "old-cache"
+    shutil.copytree(cached.output, old)
+    manifest_path = old / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["split_rule"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="split_rule"):
+        load_teacher_cache(old, cached.loaded.examples, cached.record)
 
 
 def test_a_cache_holding_held_out_words_is_refused(cached):
