@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from keyboard_model.config import load_config
 from keyboard_model.download import build
+from keyboard_model.sources import RawDocument
 
 FIXTURES = Path(__file__).parent / "fixtures"
 CONFIG = FIXTURES / "mix-test.toml"
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def build_once(tmp_path: Path, name: str) -> dict:
@@ -80,6 +85,67 @@ def test_refuses_to_overwrite_an_existing_output(tmp_path):
     (output / "keep.txt").write_text("existing", encoding="utf-8")
     with pytest.raises(FileExistsError):
         build(load_config(CONFIG), output, scale=1.0)
+
+
+def test_build_closes_the_source_stream_when_the_target_is_reached(
+    tmp_path, monkeypatch
+):
+    streams = []
+    numbers = itertools.count()
+    text = (
+        "This is a plain sentence about the sea and the sky, with enough "
+        "words to pass the cleaning rules for web text. It keeps going for a "
+        "while so that the document is longer than two hundred characters. "
+        "The harbour is quiet in the morning and the boats wait for the tide"
+    )
+
+    def tracked_iter_source(source, cache_dir):
+        def documents():
+            while True:
+                yield RawDocument(f"{text} {next(numbers)}.")
+
+        stream = documents()
+        streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(
+        "keyboard_model.download.iter_source", tracked_iter_source
+    )
+    build(
+        load_config(CONFIG),
+        tmp_path / "build",
+        scale=1.0,
+        max_shard_bytes=4096,
+        jobs=1,
+    )
+
+    assert streams
+    assert all(stream.gi_frame is None for stream in streams)
+
+
+def test_the_cli_exits_after_writing_the_manifest(tmp_path):
+    output = tmp_path / "build"
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "keyboard_model.download",
+            "--config",
+            str(CONFIG),
+            "--output",
+            str(output),
+            "--jobs",
+            "2",
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert (output / "manifest.json").is_file()
+    assert completed.stderr == ""
 
 
 def test_parallel_workers_give_the_same_shards_as_one_core(tmp_path):
