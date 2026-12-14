@@ -38,7 +38,7 @@ from .data import (
     Examples,
     TokenizerInfo,
     TrainingExample,
-    build_examples,
+    load_or_build_examples,
     load_tokenizer,
 )
 from .manifest import sha256_file, write_manifest
@@ -362,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.data is not None:
         data_path = args.data if args.data.is_absolute() else (ROOT / args.data).resolve()
     tokenizer = load_tokenizer(config.tokenizer_path)
-    examples = build_examples(
+    examples = load_or_build_examples(
         data_path, tokenizer, load_layout(config.layout_path), load_tap_config(config.tap_config_path),
         seed=config.seed, max_context_tokens=config.context_tokens, max_taps=config.max_taps,
         max_target_tokens=config.max_target_tokens, val_fraction=config.val_fraction,

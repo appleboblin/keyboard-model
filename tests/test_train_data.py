@@ -7,17 +7,23 @@ import random
 import string
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from keyboard_model.config import load_config
 from keyboard_model.data import (
+    EXAMPLES_ARRAYS,
     IGNORE_INDEX,
     ExampleSampler,
     blend_taps,
     build_examples,
+    examples_cache_key,
+    load_examples_cache,
+    load_or_build_examples,
     load_tokenizer,
+    save_examples_cache,
 )
 from keyboard_model.download import build
 from keyboard_model.taps import WORD_RE, blend, load_layout, load_tap_config, simulate_word
@@ -378,3 +384,224 @@ def test_a_word_that_shares_a_piece_keeps_its_own_target(examples, built):
     assert example.labels[-len(own) - 1 :] == (*own, tokenizer.eos_id)
     _starts, _lengths, exceptions = changed.target_ranges(np.asarray([word]))
     assert exceptions.tolist() == [True]
+
+
+CACHE_SETTINGS = {
+    "seed": 1234,
+    "max_context_tokens": 16,
+    "max_taps": 12,
+    "max_target_tokens": 8,
+    "val_fraction": 0.1,
+}
+
+
+def _silent(*_args, **_kwargs):
+    pass
+
+
+def test_the_saved_arrays_and_examples_match_a_fresh_build(examples, built, tmp_path):
+    data_dir, tokenizer = built
+    layout = load_layout(LAYOUT)
+    tap_config = load_tap_config(TAPS)
+    key = examples_cache_key(
+        data_dir,
+        tokenizer,
+        seed=1234,
+        max_taps=12,
+        max_target_tokens=8,
+        val_fraction=0.1,
+    )
+    directory = tmp_path / "examples" / key
+    assert save_examples_cache(examples, directory, key, log=_silent)
+
+    loaded = load_examples_cache(
+        directory,
+        key=key,
+        layout=layout,
+        tap_config=tap_config,
+        seed=1234,
+        max_context_tokens=16,
+        max_taps=12,
+    )
+    assert loaded is not None
+    for name in EXAMPLES_ARRAYS:
+        assert np.array_equal(
+            np.asarray(getattr(examples, name)),
+            np.asarray(getattr(loaded, name)),
+        ), name
+    assert loaded.stats["words"] == examples.stats["words"]
+
+    words = [
+        *examples.next_pool[:10].tolist(),
+        *examples.val_next_pool[:10].tolist(),
+    ]
+    for word in words:
+        word = int(word)
+        assert loaded.example(tokenizer, word) == examples.example(tokenizer, word)
+        for prefix in (1, 2, examples.max_taps):
+            assert loaded.example(tokenizer, word, prefix) == examples.example(
+                tokenizer, word, prefix
+            )
+            # Training taps depend on the epoch, so compare a later pass too.
+            assert loaded.example(
+                tokenizer, word, prefix, epoch=2
+            ) == examples.example(tokenizer, word, prefix, epoch=2)
+
+    indices = np.arange(min(64, examples.typed_examples))
+    loaded_pairs = loaded.locate_typed(indices)
+    fresh_pairs = examples.locate_typed(indices)
+    assert np.array_equal(loaded_pairs[0], fresh_pairs[0])
+    assert np.array_equal(loaded_pairs[1], fresh_pairs[1])
+
+
+def test_the_key_covers_the_documents_and_build_settings(built, tmp_path):
+    _, tokenizer = built
+    data_dir = tmp_path / "build"
+    data_dir.mkdir()
+    manifest_path = data_dir / "manifest.json"
+    manifest = {"name": "tiny", "sources": []}
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    settings = {"seed": 1, "max_taps": 12, "max_target_tokens": 8, "val_fraction": 0.1}
+    key = examples_cache_key(data_dir, tokenizer, **settings)
+
+    assert examples_cache_key(data_dir, tokenizer, **{**settings, "seed": 2}) != key
+    assert (
+        examples_cache_key(data_dir, tokenizer, **{**settings, "max_taps": 13})
+        != key
+    )
+    assert (
+        examples_cache_key(data_dir, tokenizer, **{**settings, "max_target_tokens": 9})
+        != key
+    )
+    assert (
+        examples_cache_key(data_dir, tokenizer, **{**settings, "val_fraction": 0.2})
+        != key
+    )
+    assert (
+        examples_cache_key(
+            data_dir, tokenizer, **{**settings, "split_rule": "doc-index"}
+        )
+        != key
+    )
+
+    manifest["sources"] = [{"name": "later"}]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert examples_cache_key(data_dir, tokenizer, **settings) != key
+
+
+def test_a_read_time_setting_reuses_the_cache_and_a_key_setting_does_not(built):
+    data_dir, tokenizer = built
+    layout = load_layout(LAYOUT)
+    tap_config = load_tap_config(TAPS)
+
+    messages: list[str] = []
+    first = load_or_build_examples(
+        data_dir, tokenizer, layout, tap_config, **CACHE_SETTINGS, log=messages.append
+    )
+    assert first.stats["examples_cache"]["hit"] is False
+    assert any(message.startswith("saved examples to") for message in messages)
+
+    # A shorter context slices the stored stream differently but the arrays
+    # are the same, so it must load rather than rebuild.
+    messages.clear()
+    short = load_or_build_examples(
+        data_dir,
+        tokenizer,
+        layout,
+        tap_config,
+        **{**CACHE_SETTINGS, "max_context_tokens": 3},
+        log=messages.append,
+    )
+    assert short.stats["examples_cache"]["hit"] is True
+    assert any(message.startswith("loaded examples from") for message in messages)
+    lengths = short.context_ranges(np.arange(short.word_count))[1]
+    assert int(lengths.max()) <= 3
+
+    messages.clear()
+    other = load_or_build_examples(
+        data_dir,
+        tokenizer,
+        layout,
+        tap_config,
+        **{**CACHE_SETTINGS, "seed": 4321},
+        log=messages.append,
+    )
+    assert other.stats["examples_cache"]["hit"] is False
+    assert any(message.startswith("saved examples to") for message in messages)
+
+
+def test_the_cache_can_be_skipped(built):
+    data_dir, tokenizer = built
+    layout = load_layout(LAYOUT)
+    tap_config = load_tap_config(TAPS)
+    key = examples_cache_key(
+        data_dir,
+        tokenizer,
+        seed=555,
+        max_taps=12,
+        max_target_tokens=8,
+        val_fraction=0.1,
+    )
+    directory = data_dir / "examples" / key
+    assert not directory.exists()
+
+    built_again = load_or_build_examples(
+        data_dir,
+        tokenizer,
+        layout,
+        tap_config,
+        **{**CACHE_SETTINGS, "seed": 555},
+        cache=False,
+        log=_silent,
+    )
+    assert built_again.word_count > 0
+    assert not directory.exists()
+
+
+def test_a_leftover_temp_directory_is_never_loaded(examples, built):
+    data_dir, tokenizer = built
+    layout = load_layout(LAYOUT)
+    tap_config = load_tap_config(TAPS)
+    key = examples_cache_key(
+        data_dir,
+        tokenizer,
+        seed=777,
+        max_taps=12,
+        max_target_tokens=8,
+        val_fraction=0.1,
+    )
+    root = data_dir / "examples"
+    temporary = root / f".tmp-{key}-99999"
+    # A valid-looking cache in the directory a killed write would have left.
+    assert save_examples_cache(examples, temporary, key, log=_silent)
+
+    messages: list[str] = []
+    loaded = load_or_build_examples(
+        data_dir,
+        tokenizer,
+        layout,
+        tap_config,
+        **{**CACHE_SETTINGS, "seed": 777},
+        log=messages.append,
+    )
+    assert not any(message.startswith("loaded examples from") for message in messages)
+    assert any(message.startswith("saved examples to") for message in messages)
+    assert loaded.stats["examples_cache"]["hit"] is False
+    assert (root / key / "cache.json").is_file()
+
+
+def test_no_room_for_the_cache_warns_instead_of_failing(
+    examples, tmp_path, monkeypatch
+):
+    import keyboard_model.data as data
+
+    monkeypatch.setattr(
+        data.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(total=0, used=0, free=0),
+    )
+    messages: list[str] = []
+    assert not save_examples_cache(
+        examples, tmp_path / "examples" / "key", "key", log=messages.append
+    )
+    assert messages and messages[0].startswith("not caching examples at")

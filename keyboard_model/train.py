@@ -39,7 +39,7 @@ from .data import (
     Examples,
     TokenizerInfo,
     TrainingExample,
-    build_examples,
+    load_or_build_examples,
     load_tokenizer,
 )
 from .manifest import read_manifest, sha256_file, write_manifest
@@ -202,6 +202,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dry-run",
         action="store_true",
         help="build the examples and print their counts, then stop",
+    )
+    parser.add_argument(
+        "--no-examples-cache",
+        action="store_true",
+        help="rebuild the examples every start instead of reusing the data "
+        "build's cached arrays",
     )
     return parser.parse_args(argv)
 
@@ -904,7 +910,7 @@ def run(
 
     layout = load_layout(config.layout_path)
     tap_config = load_tap_config(config.tap_config_path)
-    examples = build_examples(
+    examples = load_or_build_examples(
         config.data_path,
         tokenizer,
         layout,
@@ -914,6 +920,7 @@ def run(
         max_taps=config.max_taps,
         max_target_tokens=config.max_target_tokens,
         val_fraction=config.val_fraction,
+        cache=not bool(getattr(args, "no_examples_cache", False)),
     )
     if dry_run:
         print(json.dumps(examples.stats, indent=2, sort_keys=True))
