@@ -757,6 +757,29 @@ class _AffineCycle:
         self.step = step
         self.start = int(self.rng.integers(0, size))
 
+    def state_dict(self) -> dict[str, Any]:
+        """Where the walk is, enough to carry on from the same place."""
+        return {
+            "size": self.size,
+            "cycle": self.cycle,
+            "position": self.position,
+            "step": self.step,
+            "start": self.start,
+            "rng": self.rng.bit_generator.state,
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if int(state["size"]) != self.size:
+            raise ValueError(
+                f"the checkpoint's pool holds {state['size']} examples but this "
+                f"build holds {self.size}; resume on the build it trained on"
+            )
+        self.cycle = int(state["cycle"])
+        self.position = int(state["position"])
+        self.step = int(state["step"])
+        self.start = int(state["start"])
+        self.rng.bit_generator.state = state["rng"]
+
     def take(self, count: int) -> tuple[np.ndarray, np.ndarray]:
         if self.size < 1:
             raise IndexError("the pool is empty")
@@ -864,6 +887,32 @@ class ExampleSampler:
                 words.tolist(), prefixes.tolist(), cycles.tolist()
             )
         ]
+
+    def state_dict(self) -> dict[str, Any]:
+        """The position and random state a resumed run must carry on from.
+
+        Both cycles and the shuffle have their own generators; saving only
+        the sampler's ``rng`` would restart the walks from nowhere near the
+        examples the stopped run had reached.
+        """
+        return {
+            "training_words": self.training_words,
+            "typed_pool_size": self.typed_pool_size,
+            "rng": self.rng.bit_generator.state,
+            "next_cycle": self.next_cycle.state_dict(),
+            "typed_cycle": self.typed_cycle.state_dict(),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if int(state["training_words"]) != self.training_words:
+            raise ValueError(
+                "the checkpoint's next-word pool does not match this build"
+            )
+        if int(state["typed_pool_size"]) != self.typed_pool_size:
+            raise ValueError("the checkpoint's typed pool does not match this build")
+        self.rng.bit_generator.state = state["rng"]
+        self.next_cycle.load_state_dict(state["next_cycle"])
+        self.typed_cycle.load_state_dict(state["typed_cycle"])
 
     def batch(self, size: int) -> list[tuple[int, int | None, int | None]]:
         """Return ``(word, prefix, epoch)`` triples.

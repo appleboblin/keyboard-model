@@ -254,6 +254,18 @@ def test_sampler_returns_to_the_start_of_a_pool(examples):
     assert len(seen) == count
 
 
+def test_sampler_state_carries_on_with_the_same_batches(examples):
+    """A resume restores both walks and the shuffle, not just a seed."""
+    sampler = ExampleSampler(examples, typed_share=0.5, seed=13)
+    for _ in range(3):
+        sampler.batch(8)
+    state = sampler.state_dict()
+    expected = [sampler.batch(8) for _ in range(4)]
+    resumed = ExampleSampler(examples, typed_share=0.5, seed=999)
+    resumed.load_state_dict(state)
+    assert [resumed.batch(8) for _ in range(4)] == expected
+
+
 def test_next_word_cycle_covers_every_training_word(examples):
     sampler = ExampleSampler(examples, typed_share=0.0, seed=12)
     wanted = examples.training_word_count

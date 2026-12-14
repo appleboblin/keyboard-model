@@ -224,3 +224,57 @@ def test_a_contexts_probabilities_dont_depend_on_what_it_is_batched_with():
 class _Encoded(dict):
     def to(self, device):
         return _Encoded({key: value.to(device) for key, value in self.items()})
+
+
+def test_a_teacher_run_resumes_with_the_same_weights_and_teacher_state(cached, trained, tmp_path, monkeypatch):  # noqa: F811
+    """The teacher's random state lives in the prefetch process too."""
+    import threading
+
+    import keyboard_model.train as training
+
+    config = dataclasses.replace(
+        training.load_run_config(trained.parent / "tiny.toml"),
+        teacher_path=cached.output,
+        teacher_share=0.5,
+        max_steps=4,
+        eval_every=0,
+        checkpoint_every=1,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    full = tmp_path / "teacher-full"
+    assert training.run(config, SimpleNamespace(run=full, dry_run=False)) == 0
+
+    split = tmp_path / "teacher-split"
+    stop = threading.Event()
+    real = training.save_checkpoint
+
+    def save_then_stop(*args, **kwargs):
+        saved = real(*args, **kwargs)
+        if saved["step"] == 2:
+            stop.set()
+        return saved
+
+    monkeypatch.setattr(training, "save_checkpoint", save_then_stop)
+    assert (
+        training.run(config, SimpleNamespace(run=split, dry_run=False), stop=stop)
+        == 0
+    )
+    monkeypatch.setattr(training, "save_checkpoint", real)
+    assert (
+        training.run(
+            config, SimpleNamespace(run=split, dry_run=False, resume=True)
+        )
+        == 0
+    )
+
+    full_payload = torch.load(full / "final.pt", map_location="cpu", weights_only=False)
+    split_payload = torch.load(split / "final.pt", map_location="cpu", weights_only=False)
+    for name, tensor in full_payload["model"].items():
+        assert torch.equal(tensor, split_payload["model"][name]), name
+    assert full_payload["teacher_rng"] is not None
+    stopped = torch.load(
+        split / "step-000002.pt", map_location="cpu", weights_only=False
+    )
+    assert isinstance(stopped["teacher_rng"], dict)
