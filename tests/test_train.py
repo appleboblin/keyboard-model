@@ -300,6 +300,81 @@ def test_a_resumed_run_matches_the_uninterrupted_run(trained, tmp_path, monkeypa
     assert rates(resumed) == rates(read_manifest(full / "manifest.json"))
 
 
+def test_resume_can_start_from_a_best_checkpoint(trained, tmp_path, monkeypatch):
+    """best.pt can be newer than the last step file."""
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=4,
+        eval_every=1,
+        checkpoint_every=10,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    full = tmp_path / "best-full"
+    assert training.run(config, SimpleNamespace(run=full, dry_run=False)) == 0
+
+    split = tmp_path / "best-split"
+    stop = threading.Event()
+    real = training.save_checkpoint
+    monkeypatch.setattr(
+        training, "save_checkpoint", _stopping_save(real, 2, stop)
+    )
+    assert (
+        training.run(config, SimpleNamespace(run=split, dry_run=False), stop=stop)
+        == 0
+    )
+    assert (split / "best.pt").is_file()
+    assert training.latest_checkpoint(split).name == "best.pt"
+    stop.clear()
+    monkeypatch.setattr(training, "save_checkpoint", real)
+    assert (
+        training.run(
+            config, SimpleNamespace(run=split, dry_run=False, resume=True), stop=stop
+        )
+        == 0
+    )
+    resumed = read_manifest(split / "manifest.json")
+    assert resumed["status"] == "finished"
+    assert Path(resumed["resumes"][0]["checkpoint"]).name == "best.pt"
+    full_payload = torch.load(full / "final.pt", map_location="cpu", weights_only=False)
+    split_payload = torch.load(split / "final.pt", map_location="cpu", weights_only=False)
+    for name, tensor in full_payload["model"].items():
+        assert torch.equal(tensor, split_payload["model"][name]), name
+
+
+def test_resume_refuses_settings_that_changed(trained, tmp_path, monkeypatch):
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=4,
+        eval_every=0,
+        checkpoint_every=1,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    run_dir = tmp_path / "changed"
+    stop = threading.Event()
+    real = training.save_checkpoint
+    monkeypatch.setattr(
+        training, "save_checkpoint", _stopping_save(real, 2, stop)
+    )
+    assert (
+        training.run(config, SimpleNamespace(run=run_dir, dry_run=False), stop=stop)
+        == 0
+    )
+    monkeypatch.setattr(training, "save_checkpoint", real)
+    changed = replace(config, learning_rate=config.learning_rate * 2)
+    with pytest.raises(ValueError, match="different settings: learning_rate"):
+        training.run(
+            changed, SimpleNamespace(run=run_dir, dry_run=False, resume=True)
+        )
+
+
 def test_old_checkpoints_are_pruned_and_the_best_is_kept(trained, tmp_path):
     import keyboard_model.train as training
 
