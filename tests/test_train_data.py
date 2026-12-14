@@ -254,6 +254,17 @@ def test_sampler_returns_to_the_start_of_a_pool(examples):
     assert len(seen) == count
 
 
+def test_next_word_cycle_covers_every_training_word(examples):
+    sampler = ExampleSampler(examples, typed_share=0.0, seed=12)
+    wanted = examples.training_word_count
+    seen: list[int] = []
+    while len(seen) < wanted:
+        seen.extend(word for word, _prefix, _epoch in sampler.batch(1))
+    assert len(seen) == wanted
+    assert len(set(seen)) == wanted
+    assert set(seen) == set(examples.next_pool.tolist())
+
+
 def test_batched_blend_matches_the_scalar_blend():
     layout = load_layout(LAYOUT)
     config = load_tap_config(TAPS)

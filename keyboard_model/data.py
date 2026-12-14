@@ -170,8 +170,8 @@ class Examples:
     next; ``doc_offsets`` says where each document starts, so a context slice
     never runs into the previous document.  A word is a ``word_starts`` entry
     (the token its context stops at) plus ``target_lengths`` (the tokens it
-    itself covers).  A few words whose target shares a piece with the text
-    around them cannot be cut from the stream; their own pieces live in the
+    itself covers).  A word whose target shares a piece with the text around
+    it cannot be cut from the stream; its own pieces live in the
     ``exception_*`` arrays.
     """
 
@@ -835,13 +835,14 @@ class ExampleSampler:
             ]
         items: list[int] = []
         while len(items) < count:
-            # Draw a little more than needed: a held-out word is dropped and
-            # another drawn.  The cycle still visits every training word once.
-            wanted = count - len(items)
-            positions, _cycles = self.next_cycle.take(wanted * 2 + 8)
+            # Draw only what the batch still needs.  Held-out words are
+            # dropped and another position drawn, so the cycle advances over
+            # every word exactly once and still yields every training word.
+            need = count - len(items)
+            positions, _cycles = self.next_cycle.take(need)
             words = positions.astype(np.int64)
             keep = words[~self.examples.is_val[words]]
-            items.extend(int(word) for word in keep[:wanted].tolist())
+            items.extend(int(word) for word in keep.tolist())
         return items
 
     def _typed_items(self, count: int) -> list[tuple[int, int, int | None]]:
