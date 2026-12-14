@@ -569,7 +569,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 config.max_taps, config.max_target_tokens, config.val_fraction,
             ),
         )
-    if len(examples.next_pool) == 0 or len(examples.typed_pool) == 0:
+    if examples.training_word_count == 0 or examples.typed_examples == 0:
         raise RuntimeError("the build produced no training examples")
 
     random.seed(config.seed)
@@ -719,8 +719,8 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         f"{config.name}: {model.parameter_count():,} parameters on {manifest['device']['name']}"
     )
     print(
-        f"  {len(examples.next_pool):,} next-word and "
-        f"{len(examples.typed_pool):,} typed examples; "
+        f"  {examples.training_word_count:,} next-word and "
+        f"{examples.typed_examples:,} typed examples; "
         f"batch {config.batch_size}, typed share {config.typed_share:.2f}"
     )
 
@@ -729,13 +729,16 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
 
     def make_batch() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
         specs = sampler.batch(config.batch_size)
-        items = [examples.example(tokenizer, word, prefix) for word, prefix in specs]
+        items = [
+            examples.example(tokenizer, word, prefix, epoch=epoch)
+            for word, prefix, epoch in specs
+        ]
         extra = None
         if teacher is not None:
             rows: list[TrainingExample] = []
             slots: list[int] = []
             probs: list[np.ndarray] = []
-            for word, prefix in specs:
+            for word, prefix, _epoch in specs:
                 if prefix is not None or teacher_rng.random() >= config.teacher_share:
                     continue
                 found = teacher.candidates(word)

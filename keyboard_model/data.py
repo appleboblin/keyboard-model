@@ -1,7 +1,16 @@
-"""Turn a built mix into keyboard training examples.
+"""Turn a built mix into keyboard training examples, without copying the text.
 
-Option 2 from issue #8: every word gives one next-word example and, for each
-prefix of its simulated taps, one typed-word example.  A typed example is::
+Option 4 from issue #20: a build stores every document's token ids once, in one
+flat stream.  Each word gets a small record: where its context ends in the
+stream, how long its target is, how many letters it has and whether it is
+held out.  The context is a slice of the stream, and the taps are simulated
+when a batch is built (in the prefetch thread), seeded per word and epoch, so
+a run is reproducible and gets fresh typos on each pass.  Held-out words use a
+seed that depends only on the word, so validation and evaluation do not move
+between epochs.
+
+Every word gives one next-word example and, for each prefix of the word's
+letters, one typed-word example::
 
     <bos> context <typed_start> tap tap ... <typed_end> word
 
@@ -15,7 +24,10 @@ batch mixes both kinds of example at the share set in the training config.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
+import math
+import random
 import sys
 import time
 from array import array
@@ -31,9 +43,11 @@ from .taps import (
     Layout,
     TapConfig,
     WORD_RE,
+    WordTaps,
+    choose_level,
     load_layout,
     load_tap_config,
-    simulate_text,
+    simulate_word,
 )
 
 IGNORE_INDEX = -100
@@ -41,6 +55,12 @@ SPLIT_RULE = "text-hash"
 # ``text-hash`` is the rule training uses now; ``doc-index`` is the older one,
 # kept so a run trained before the change can be scored on its own split.
 SPLIT_RULES = (SPLIT_RULE, "doc-index")
+# A cache built for another example format would hold contexts and teacher
+# rows that no longer line up with the ones training builds.
+EXAMPLES_FORMAT = "stream-v1"
+# The typed pools are far too large to keep a cumulative offset per word on a
+# full build.  A block index gives the same lookup with one entry per block.
+TYPED_BLOCK = 512
 
 
 @dataclass(frozen=True)
@@ -57,6 +77,7 @@ class TokenizerInfo:
     typed_start_id: int
     typed_end_id: int
     letter_token_ids: tuple[int, ...]
+    word_initial_ids: frozenset[int]
     model_sha256: str
 
     def encode(self, text: str) -> list[int]:
@@ -64,6 +85,20 @@ class TokenizerInfo:
 
     def decode(self, ids: Sequence[int]) -> str:
         return self.processor.decode([int(value) for value in ids])
+
+    def pieces(self, text: str) -> tuple[list[int], list[int], list[int]]:
+        """Token ids and the character range each piece covers.
+
+        The offsets come from SentencePiece's own proto, so a word's piece
+        range is exact even when a piece carries the space before the word.
+        """
+        proto = self.processor.encode_as_immutable_proto(text)
+        pieces = list(proto.pieces)
+        return (
+            [piece.id for piece in pieces],
+            [piece.begin for piece in pieces],
+            [piece.end for piece in pieces],
+        )
 
     def letter_ids(self) -> dict[str, int]:
         return {
@@ -89,6 +124,11 @@ def load_tokenizer(path: str | Path) -> TokenizerInfo:
         return token_id
 
     letters = tuple(required(chr(ord("a") + index)) for index in range(26))
+    word_initial = frozenset(
+        token_id
+        for token_id in range(processor.get_piece_size())
+        if processor.id_to_piece(token_id).startswith("▁")
+    )
     pad_id = processor.pad_id()
     if pad_id < 0:
         pad_id = processor.unk_id()
@@ -103,6 +143,7 @@ def load_tokenizer(path: str | Path) -> TokenizerInfo:
         typed_start_id=required("<typed_start>"),
         typed_end_id=required("<typed_end>"),
         letter_token_ids=letters,
+        word_initial_ids=word_initial,
         model_sha256=sha256_file(model_path),
     )
 
@@ -123,53 +164,160 @@ class TrainingExample:
 
 @dataclass
 class Examples:
-    """All words in a build, stored flat to keep a smoke build small."""
+    """A build as one token stream plus compact per-word records.
 
-    contexts: np.ndarray  # int32, concatenated
-    context_offsets: np.ndarray  # int64, one per word plus the end
-    targets: np.ndarray  # int32, concatenated
-    target_offsets: np.ndarray  # int64, one per word plus the end
-    tap_ids: np.ndarray  # int32, [total_taps, blend_k] flattened
-    tap_weights: np.ndarray  # float32, same shape as tap_ids
-    tap_offsets: np.ndarray  # int64, one per word plus the end (in taps)
+    ``tokens`` holds every document's token ids once, one document after the
+    next; ``doc_offsets`` says where each document starts, so a context slice
+    never runs into the previous document.  A word is a ``word_starts`` entry
+    (the token its context stops at) plus ``target_lengths`` (the tokens it
+    itself covers).  A few words whose target shares a piece with the text
+    around them cannot be cut from the stream; their own pieces live in the
+    ``exception_*`` arrays.
+    """
+
+    tokens: np.ndarray  # uint16, every document's token ids once
+    doc_offsets: np.ndarray  # int64, one per document plus the end
+    word_starts: np.ndarray  # int32, the token the word's context stops at
+    target_lengths: np.ndarray  # uint8, tokens the stream target covers (0 = exception)
+    typed_counts: np.ndarray  # uint8, letter prefixes for training words
     is_val: np.ndarray  # bool, one per word
-    next_pool: np.ndarray  # int32 word indices for training
-    typed_pool: np.ndarray  # int32 [n, 2]: word index and tap prefix
     val_next_pool: np.ndarray
-    val_typed_pool: np.ndarray
+    val_typed_pool: np.ndarray  # int32 [n, 2]: word index and letter prefix
+    exception_words: np.ndarray  # int32, sorted
+    exception_offsets: np.ndarray  # int64, one per exception plus the end
+    exception_targets: np.ndarray  # int32, the exception words' own pieces
+    typed_block_ends: np.ndarray  # int64, cumulative typed prefixes per block
+    layout: Layout
+    tap_config: TapConfig
+    seed: int
+    max_context_tokens: int
+    max_taps: int
     stats: dict[str, Any]
 
     @property
     def blend_k(self) -> int:
-        if self.tap_ids.size == 0:
-            return 0
-        return int(self.tap_ids.shape[-1])
+        return self.tap_config.blend_k
 
     @property
     def word_count(self) -> int:
-        return int(self.context_offsets.size - 1)
+        return int(self.word_starts.size)
+
+    @property
+    def typed_examples(self) -> int:
+        """Typed prefixes available for training."""
+        return int(self.typed_block_ends[-1]) if self.typed_block_ends.size else 0
+
+    @property
+    def training_word_count(self) -> int:
+        return int(self.is_val.size - int(self.is_val.sum()))
+
+    @property
+    def next_pool(self) -> np.ndarray:
+        """Every training word index; training samples without this array.
+
+        Tests and tools that need the whole pool can ask for it; the sampler
+        and the teacher cache draw from the words and skip the held-out ones,
+        so a full build does not keep a second copy of the indices.
+        """
+        return np.flatnonzero(~self.is_val).astype(np.int32)
+
+    def _exception_range(self, word: int) -> tuple[int, int] | None:
+        position = int(np.searchsorted(self.exception_words, word))
+        if position >= self.exception_words.size:
+            return None
+        if int(self.exception_words[position]) != word:
+            return None
+        return (
+            int(self.exception_offsets[position]),
+            int(self.exception_offsets[position + 1]),
+        )
 
     def context(self, word: int) -> np.ndarray:
-        return self.contexts[
-            self.context_offsets[word] : self.context_offsets[word + 1]
-        ]
+        start = int(self.word_starts[word])
+        document = int(np.searchsorted(self.doc_offsets, start, side="right") - 1)
+        first = max(int(self.doc_offsets[document]), start - self.max_context_tokens)
+        return self.tokens[first:start]
 
     def target(self, word: int) -> np.ndarray:
-        return self.targets[self.target_offsets[word] : self.target_offsets[word + 1]]
+        exception = self._exception_range(word)
+        if exception is not None:
+            first, stop = exception
+            return self.exception_targets[first:stop]
+        start = int(self.word_starts[word])
+        return self.tokens[start : start + int(self.target_lengths[word])]
 
-    def tap_count(self, word: int) -> int:
-        return int(self.tap_offsets[word + 1] - self.tap_offsets[word])
+    def context_ranges(self, words: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Context start and length for many words, without copying the text."""
+        words = np.asarray(words, dtype=np.int64)
+        starts = self.word_starts[words].astype(np.int64)
+        documents = np.searchsorted(self.doc_offsets, starts, side="right") - 1
+        first = np.maximum(
+            self.doc_offsets[documents], starts - self.max_context_tokens
+        )
+        return first, starts - first
 
-    def taps(self, word: int, prefix: int) -> tuple[np.ndarray, np.ndarray]:
-        start = int(self.tap_offsets[word])
-        stop = start + prefix
-        return self.tap_ids[start:stop], self.tap_weights[start:stop]
+    def target_ranges(
+        self, words: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Stream target starts and lengths, plus which words are exceptions."""
+        words = np.asarray(words, dtype=np.int64)
+        starts = self.word_starts[words].astype(np.int64)
+        lengths = self.target_lengths[words].astype(np.int64)
+        positions = np.searchsorted(self.exception_words, words)
+        exceptions = np.zeros(words.size, dtype=bool)
+        inside = positions < self.exception_words.size
+        exceptions[inside] = self.exception_words[positions[inside]] == words[inside]
+        return starts, lengths, exceptions
+
+    def word_text(self, tokenizer: TokenizerInfo, word: int) -> str:
+        return tokenizer.decode(self.target(word).tolist())
+
+    def _taps(
+        self,
+        tokenizer: TokenizerInfo,
+        word: int,
+        prefix: int,
+        epoch: int | None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        text = self.word_text(tokenizer, word)
+        # A held-out word must not move between epochs: validation and
+        # evaluation compare runs on the same taps.  A training word gets a
+        # seed per (word, epoch), so every pass has fresh typos.
+        fixed = epoch is None or bool(self.is_val[word])
+        seed = tap_seed(self.seed, int(word), None if fixed else epoch)
+        rng = random.Random(seed)
+        simulation = simulate_word(
+            text, self.layout, choose_level(self.tap_config.levels, rng), rng
+        )
+        return self._blend(simulation, prefix)
+
+    def _blend(
+        self, simulation: WordTaps, prefix: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if prefix < 0:
+            raise ValueError("a typed prefix must not be negative")
+        letters = len(simulation.letter_offsets) - 1
+        typed = min(int(prefix), letters)
+        stop = min(simulation.letter_offsets[typed], self.max_taps)
+        return blend_taps(
+            simulation.taps[:stop],
+            self.layout,
+            self.tap_config.blend_k,
+            self.tap_config.blend_temperature,
+        )
+
+    def taps(
+        self, tokenizer: TokenizerInfo, word: int, prefix: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """The taps for a word with the seed held-out and evaluation use."""
+        return self._taps(tokenizer, word, prefix, epoch=None)
 
     def example(
         self,
         tokenizer: TokenizerInfo,
         word: int,
         prefix: int | None = None,
+        epoch: int | None = None,
     ) -> TrainingExample:
         context = self.context(word)
         # The word ends with the end token, so the model learns where a word
@@ -197,15 +345,14 @@ class Examples:
                 tap_positions=(),
             )
 
-        if prefix < 0 or prefix > self.tap_count(word):
-            raise ValueError(f"word {word} has no tap prefix {prefix}")
-        tap_ids, tap_weights = self.taps(word, prefix)
+        tap_ids, tap_weights = self._taps(tokenizer, word, prefix, epoch)
+        taps = len(tap_ids)
         start = 1 + len(context) + 1
         input_ids = (
             tokenizer.bos_id,
             *context.tolist(),
             tokenizer.typed_start_id,
-            *(0 for _ in range(prefix)),
+            *(0 for _ in range(taps)),
             tokenizer.typed_end_id,
             *target.tolist(),
         )
@@ -219,8 +366,61 @@ class Examples:
             tap_weights=tuple(
                 tuple(float(value) for value in row) for row in tap_weights
             ),
-            tap_positions=tuple(range(start, start + prefix)),
+            tap_positions=tuple(range(start, start + taps)),
         )
+
+    def locate_typed(self, indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Word and letter prefix for a typed-pool index.
+
+        The index is uniform over every training word's prefixes.  A per-word
+        cumulative array would be 8 GB on a full build, so each block of
+        ``TYPED_BLOCK`` words carries one cumulative start and the word is
+        found inside its block.
+        """
+        indices = np.asarray(indices, dtype=np.int64)
+        blocks = np.searchsorted(self.typed_block_ends, indices, side="right") - 1
+        local = indices - self.typed_block_ends[blocks]
+        words = np.empty(indices.size, dtype=np.int32)
+        prefixes = np.empty(indices.size, dtype=np.int32)
+        for position in range(indices.size):
+            first = int(blocks[position]) * TYPED_BLOCK
+            counts = self.typed_counts[first : first + TYPED_BLOCK]
+            running = np.cumsum(counts, dtype=np.int64)
+            inside = int(np.searchsorted(running, int(local[position]), side="right"))
+            words[position] = first + inside
+            before = int(running[inside - 1]) if inside else 0
+            prefixes[position] = int(local[position]) - before + 1
+        return words, prefixes
+
+    def memory_estimate(self) -> dict[str, int]:
+        """Bytes each stored array occupies, for a manifest or a report."""
+        arrays = {
+            "tokens": self.tokens,
+            "doc_offsets": self.doc_offsets,
+            "word_starts": self.word_starts,
+            "target_lengths": self.target_lengths,
+            "typed_counts": self.typed_counts,
+            "is_val": self.is_val,
+            "val_next_pool": self.val_next_pool,
+            "val_typed_pool": self.val_typed_pool,
+            "exception_words": self.exception_words,
+            "exception_offsets": self.exception_offsets,
+            "exception_targets": self.exception_targets,
+            "typed_block_ends": self.typed_block_ends,
+        }
+        return {name: int(value.nbytes) for name, value in arrays.items()}
+
+
+def tap_seed(seed: int, word: int, epoch: int | None) -> int:
+    """A stable 64-bit seed for a word's taps; ``None`` fixes them for scoring."""
+    value = (int(seed) ^ 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    values = (int(word), 0 if epoch is None else int(epoch) + 1)
+    for item in values:
+        value = (value ^ (item & 0xFFFFFFFFFFFFFFFF)) * 0xBF58476D1CE4E5B9
+        value &= 0xFFFFFFFFFFFFFFFF
+        value ^= value >> 29
+    value = (value * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return value ^ (value >> 31)
 
 
 def blend_taps(
@@ -273,15 +473,6 @@ def _read_documents(data_dir: Path) -> Iterator[tuple[int, dict[str, Any], str]]
                     index += 1
 
 
-def _trim_context(text: str, max_chars: int) -> str:
-    """Keep the end of the context, starting at a word boundary."""
-    if len(text) <= max_chars:
-        return text
-    window = text[-max_chars:]
-    boundary = window.find(" ")
-    return window[boundary + 1 :] if boundary >= 0 else window
-
-
 def _is_validation(
     text: str, doc_index: int, val_every: int, split_rule: str
 ) -> bool:
@@ -319,14 +510,22 @@ def build_examples(
     split_rule: str = SPLIT_RULE,
     log: Any = print,
 ) -> Examples:
-    """Read every word of a build and make its next-word and typed examples.
+    """Read every word of a build and store the stream and its word records.
 
     ``split_rule`` chooses the held-out documents: ``text-hash`` by content,
     the rule training uses, or ``doc-index`` by position, the rule runs
     trained before #17 used, so their evaluation rebuilds their own split.
+    No taps are simulated here; a batch makes them when it needs them.
     """
     if max_context_tokens < 0 or max_taps < 1 or max_target_tokens < 1:
         raise ValueError("context, tap and target limits must be positive")
+    if max_taps > 255 or max_target_tokens > 255:
+        raise ValueError("max_taps and max_target_tokens must fit in one byte")
+    if tokenizer.vocab_size > 0xFFFF:
+        raise ValueError(
+            "the token stream stores ids in 16 bits, so the tokenizer must "
+            f"have at most 65,535 pieces, not {tokenizer.vocab_size}"
+        )
     if not 0.0 <= val_fraction < 1.0:
         raise ValueError("val_fraction must be in [0, 1)")
     if split_rule not in SPLIT_RULES:
@@ -339,120 +538,135 @@ def build_examples(
     manifest_sha256 = sha256_file(data_dir / "manifest.json")
     started = time.monotonic()
 
-    context_chars = max(64, max_context_tokens * 8)
     val_every = round(1.0 / val_fraction) if val_fraction > 0 else 0
+    token_limit = np.iinfo(np.int32).max
 
-    context_flat = array("i")
-    context_offsets = array("q", [0])
-    target_flat = array("i")
-    target_offsets = array("q", [0])
-    tap_ids_flat = array("i")
-    tap_weights_flat = array("f")
-    tap_offsets = array("q", [0])
+    tokens = array("H")
+    doc_offsets = array("q", [0])
+    word_starts = array("i")
+    target_lengths = array("B")
+    typed_counts = array("B")
     is_val = array("b")
+    exception_words = array("i")
+    exception_offsets = array("q", [0])
+    exception_targets = array("i")
 
     documents = 0
     skipped = 0
-    llm_words = 0
-    total_taps = 0
+    words = 0
+    stream_targets = 0
     last_report = time.monotonic()
 
-    documents_iter = _read_documents(data_dir)
-    for doc_index, _record, text in documents_iter:
+    for doc_index, _record, text in _read_documents(data_dir):
         documents += 1
         validation = _is_validation(text, doc_index, val_every, split_rule)
-        simulation = simulate_text(
-            text, layout, tap_config, seed=seed + doc_index
-        )
-        matches = list(WORD_RE.finditer(text))
-        if len(matches) != len(simulation.words):
+        ids, begins, ends = tokenizer.pieces(text)
+        if len(tokens) + len(ids) > token_limit:
             raise RuntimeError(
-                f"document {doc_index}: {len(matches)} words but "
-                f"{len(simulation.words)} simulated words"
+                "the token stream no longer fits in int32; this format needs "
+                "a wider position type before a build this large can train"
             )
+        document_start = len(tokens)
+        tokens.extend(ids)
+        doc_offsets.append(len(tokens))
 
-        for match, word_taps in zip(matches, simulation.words):
-            target_ids = tokenizer.encode(word_taps.target)
-            if not target_ids or len(target_ids) > max_target_tokens:
-                skipped += 1
-                continue
-            if tokenizer.decode(target_ids) != word_taps.target:
-                skipped += 1
-                continue
+        for match in WORD_RE.finditer(text):
+            word = match.group()
+            first, last = match.span()
+            # The first piece at or after the word's first letter; a piece
+            # carrying the space (or a quote) before it belongs to the word.
+            start = bisect.bisect_right(ends, first)
+            if start >= len(ids):
+                break
+            stop = bisect.bisect_left(begins, last, lo=start)
+            target = ids[start:stop]
+            # A piece carrying the space before the word marks a word start.
+            # A bare piece after a quote or digit would train the model to
+            # start a word without the marker the search and the format use,
+            # so those words keep their own pieces instead.
+            word_initial = bool(target) and target[0] in tokenizer.word_initial_ids
+            if (
+                word_initial
+                and tokenizer.decode(target) == word
+                and len(target) <= max_target_tokens
+            ):
+                length = len(target)
+                stream_targets += 1
+            else:
+                target = tokenizer.encode(word)
+                if (
+                    not target
+                    or len(target) > max_target_tokens
+                    or tokenizer.decode(target) != word
+                ):
+                    skipped += 1
+                    continue
+                length = 0  # the exception table holds this word's pieces
+                exception_words.append(words)
+                exception_offsets.append(exception_offsets[-1] + len(target))
+                exception_targets.extend(target)
 
-            context_text = text[: match.start()].rstrip()
-            context_ids = tokenizer.encode(_trim_context(context_text, context_chars))
-            if len(context_ids) > max_context_tokens:
-                context_ids = context_ids[-max_context_tokens:]
-            context_flat.extend(context_ids)
-            context_offsets.append(len(context_flat))
-
-            target_flat.extend(target_ids)
-            target_offsets.append(len(target_flat))
-
-            taps = word_taps.taps[:max_taps]
-            if taps:
-                letters, weights = blend_taps(
-                    taps,
-                    layout,
-                    tap_config.blend_k,
-                    tap_config.blend_temperature,
-                )
-                letter_ids = np.asarray(tokenizer.letter_token_ids, dtype=np.int64)
-                tap_ids = letter_ids[letters]
-                tap_ids_flat.extend(int(value) for value in tap_ids.ravel())
-                tap_weights_flat.extend(float(value) for value in weights.ravel())
-                total_taps += len(taps)
-            tap_offsets.append(tap_offsets[-1] + len(taps))
-
+            word_starts.append(document_start + start)
+            target_lengths.append(length)
+            typed_counts.append(min(sum(char.isalpha() for char in word), max_taps))
             is_val.append(1 if validation else 0)
-            llm_words += 1
-
+            words += 1
         if time.monotonic() - last_report > 10.0:
             print(
-                f"  {documents:,} documents, {llm_words:,} words, "
-                f"{total_taps:,} taps",
+                f"  {documents:,} documents, {words:,} words, "
+                f"{len(tokens):,} tokens",
                 file=sys.stderr,
                 flush=True,
             )
             last_report = time.monotonic()
 
-    contexts = np.asarray(context_flat, dtype=np.int32)
-    targets = np.asarray(target_flat, dtype=np.int32)
-    tap_ids = np.asarray(tap_ids_flat, dtype=np.int32).reshape(-1, tap_config.blend_k)
-    tap_weights = np.asarray(tap_weights_flat, dtype=np.float32).reshape(
-        -1, tap_config.blend_k
-    )
-    context_offsets = np.asarray(context_offsets, dtype=np.int64)
-    target_offsets = np.asarray(target_offsets, dtype=np.int64)
-    tap_offsets = np.asarray(tap_offsets, dtype=np.int64)
-    is_val = np.asarray(is_val, dtype=bool)
+    tokens_array = np.frombuffer(tokens, dtype=np.uint16)
+    word_starts_array = np.frombuffer(word_starts, dtype=np.int32)
+    target_lengths_array = np.frombuffer(target_lengths, dtype=np.uint8)
+    typed_counts_array = np.frombuffer(typed_counts, dtype=np.uint8)
+    is_val_array = np.frombuffer(is_val, dtype=np.bool_)
+    doc_offsets_array = np.frombuffer(doc_offsets, dtype=np.int64)
 
-    words = llm_words
     all_words = np.arange(words, dtype=np.int32)
-    counts = np.diff(tap_offsets).astype(np.int64)
-    word_ids = np.repeat(all_words, counts)
-    prefix = (
-        np.arange(int(counts.sum()), dtype=np.int32)
-        - np.repeat(tap_offsets[:-1], counts)
-        + 1
+    val_next_pool = all_words[is_val_array]
+    training_words = int(words - val_next_pool.size)
+
+    # The typed pools are the letter prefixes of each word.  The held-out side
+    # is still written out because validation and evaluation read it directly;
+    # the training side is only an index over the counts.
+    held_out = np.flatnonzero(is_val_array).astype(np.int32)
+    held_counts = typed_counts_array[held_out].astype(np.int64)
+    held_total = int(held_counts.sum())
+    if held_total:
+        held_prefix = (
+            np.arange(held_total, dtype=np.int64)
+            - np.repeat(np.cumsum(held_counts) - held_counts, held_counts)
+            + 1
+        )
+        val_typed_pool = np.stack(
+            (np.repeat(held_out, held_counts), held_prefix), axis=1
+        ).astype(np.int32)
+    else:
+        val_typed_pool = np.zeros((0, 2), dtype=np.int32)
+    typed_counts_array[is_val_array] = 0
+
+    # A block index over the training prefixes: one cumulative offset per
+    # block instead of one per word (which would not fit for a full build).
+    full_blocks = words // TYPED_BLOCK
+    block_sums = (
+        typed_counts_array[: full_blocks * TYPED_BLOCK]
+        .reshape(full_blocks, TYPED_BLOCK)
+        .sum(axis=1, dtype=np.int64)
     )
-    typed_all = np.stack((word_ids, prefix), axis=1).astype(np.int32)
+    rests = int(typed_counts_array[full_blocks * TYPED_BLOCK :].sum())
+    typed_block_ends = np.concatenate(
+        (
+            np.zeros(1, dtype=np.int64),
+            np.cumsum(np.append(block_sums, rests), dtype=np.int64),
+        )
+    )
 
-    train_mask = ~is_val
-    next_pool = all_words[train_mask]
-    typed_pool = typed_all[train_mask[typed_all[:, 0]]]
-    val_mask = is_val
-    val_next_pool = all_words[val_mask]
-    val_typed_pool = typed_all[val_mask[typed_all[:, 0]]]
-
-    # The build is ordered by source and document, so a short run would
-    # otherwise see only FineWeb-Edu.  Shuffle the training pools once, with
-    # the build's seed, so a smoke run covers the whole mix.
-    order = np.random.default_rng(seed)
-    next_pool = next_pool[order.permutation(len(next_pool))]
-    typed_pool = typed_pool[order.permutation(len(typed_pool))]
-
+    typed_total = int(typed_block_ends[-1])
     stats = {
         "data": {
             "path": str(data_dir.resolve()),
@@ -462,54 +676,115 @@ def build_examples(
             "estimated_tokens": manifest.get("total", {}).get("estimated_tokens"),
             "documents": documents,
         },
+        "examples_format": EXAMPLES_FORMAT,
         "max_context_tokens": max_context_tokens,
         "max_taps": max_taps,
         "max_target_tokens": max_target_tokens,
         "val_fraction": val_fraction,
         "split_rule": split_rule,
         "words": words,
+        "tokens": int(tokens_array.size),
+        "stream_targets": stream_targets,
+        "exception_targets": len(exception_words),
         "skipped_words": skipped,
-        "taps": total_taps,
-        "next_examples": int(next_pool.size),
-        "typed_examples": int(typed_pool.shape[0]),
+        "next_examples": training_words,
+        "typed_examples": typed_total,
         "val_next_examples": int(val_next_pool.size),
         "val_typed_examples": int(val_typed_pool.shape[0]),
         "seconds": round(time.monotonic() - started, 2),
     }
     log(
         f"{documents:,} documents, {words:,} words, "
-        f"{total_taps:,} taps, {skipped:,} skipped words in "
-        f"{stats['seconds']:.1f}s"
+        f"{typed_total:,} typed prefixes, {skipped:,} skipped words, "
+        f"{tokens_array.size:,} tokens in {stats['seconds']:.1f}s"
     )
     log(
-        f"  train: {len(next_pool):,} next-word, {len(typed_pool):,} typed; "
+        f"  train: {training_words:,} next-word, {typed_total:,} typed; "
         f"val: {len(val_next_pool):,} next-word, "
-        f"{len(val_typed_pool):,} typed"
+        f"{val_typed_pool.shape[0]:,} typed"
     )
     return Examples(
-        contexts=contexts,
-        context_offsets=context_offsets,
-        targets=targets,
-        target_offsets=target_offsets,
-        tap_ids=tap_ids,
-        tap_weights=tap_weights,
-        tap_offsets=tap_offsets,
-        is_val=is_val,
-        next_pool=next_pool,
-        typed_pool=typed_pool,
+        tokens=tokens_array,
+        doc_offsets=doc_offsets_array,
+        word_starts=word_starts_array,
+        target_lengths=target_lengths_array,
+        typed_counts=typed_counts_array,
+        is_val=is_val_array,
         val_next_pool=val_next_pool,
         val_typed_pool=val_typed_pool,
+        exception_words=np.frombuffer(exception_words, dtype=np.int32),
+        exception_offsets=np.frombuffer(exception_offsets, dtype=np.int64),
+        exception_targets=np.frombuffer(exception_targets, dtype=np.int32),
+        typed_block_ends=typed_block_ends,
+        layout=layout,
+        tap_config=tap_config,
+        seed=seed,
+        max_context_tokens=max_context_tokens,
+        max_taps=max_taps,
         stats=stats,
     )
 
 
-class ExampleSampler:
-    """Draw mixed batches from separate next-word and typed pools.
+class _AffineCycle:
+    """A permutation of ``range(size)`` without storing one.
 
-    Each pool is shuffled once per cycle, so every example is seen before any
-    is repeated.  The next-word pool is usually much smaller than the typed
-    one, so it repeats several times per typed cycle; that is what keeps the
-    configured share in every batch.
+    Consecutive positions step by ``a`` modulo ``size``; ``a`` is coprime to
+    ``size``, so one cycle visits every index exactly once.  A full build's
+    typed pool is billions of entries, and a shuffled copy would not fit in
+    memory.  Each new cycle picks a fresh step and start.
+    """
+
+    def __init__(self, size: int, rng: np.random.Generator) -> None:
+        self.size = int(size)
+        self.rng = rng
+        self.cycle = 0
+        self.position = 0
+        self._choose()
+
+    def _choose(self) -> None:
+        size = self.size
+        if size <= 1:
+            self.step, self.start = 1, 0
+            return
+        limit = min(size, 1 << 30)
+        while True:
+            step = int(self.rng.integers(1, limit))
+            if math.gcd(step, size) == 1:
+                break
+        self.step = step
+        self.start = int(self.rng.integers(0, size))
+
+    def take(self, count: int) -> tuple[np.ndarray, np.ndarray]:
+        if self.size < 1:
+            raise IndexError("the pool is empty")
+        if count < 1:
+            raise ValueError("count must be positive")
+        values: list[np.ndarray] = []
+        cycles: list[np.ndarray] = []
+        left = int(count)
+        while left:
+            room = self.size - self.position
+            step = min(left, room)
+            local = np.arange(self.position, self.position + step, dtype=np.uint64)
+            values.append((int(self.step) * local + int(self.start)) % int(self.size))
+            cycles.append(np.full(step, self.cycle, dtype=np.int64))
+            self.position += step
+            left -= step
+            if self.position == self.size:
+                self.position = 0
+                self.cycle += 1
+                self._choose()
+        return np.concatenate(values), np.concatenate(cycles)
+
+
+class ExampleSampler:
+    """Draw mixed batches from the next-word and typed pools.
+
+    Each pool is a cycle over every example, so a run sees every training
+    word before repeating one; the typed cycle is a walk over the per-word
+    prefix counts, not a materialised list of pairs.  A new cycle changes the
+    order and starts the next epoch, which gives every training word fresh
+    taps.
     """
 
     def __init__(
@@ -523,56 +798,88 @@ class ExampleSampler:
             raise ValueError("typed_share must be in [0, 1]")
         self.examples = examples
         self.typed_share = typed_share
-        self.next_pool = (
-            examples.val_next_pool if validation else examples.next_pool
+        self.validation = validation
+        self.next_pool = examples.val_next_pool if validation else None
+        self.training_words = (
+            len(examples.val_next_pool)
+            if validation
+            else examples.training_word_count
         )
-        self.typed_pool = (
-            examples.val_typed_pool if validation else examples.typed_pool
+        self.typed_pool_size = (
+            len(examples.val_typed_pool) if validation else examples.typed_examples
         )
-        if len(self.next_pool) == 0 and len(self.typed_pool) == 0:
+        if self.training_words == 0 and self.typed_pool_size == 0:
             raise ValueError("the build has no examples to sample")
         self.rng = np.random.default_rng(seed)
-        self.next_order = self.rng.permutation(len(self.next_pool))
-        self.typed_order = self.rng.permutation(len(self.typed_pool))
-        self.next_position = 0
-        self.typed_position = 0
-        self.next_cycles = 0
-        self.typed_cycles = 0
+        # A training cycle walks every word and drops the held-out ones; a
+        # validation cycle walks the small held-out pool directly.
+        self.next_cycle = _AffineCycle(
+            self.training_words if validation else examples.word_count,
+            np.random.default_rng(seed + 1),
+        )
+        self.typed_cycle = _AffineCycle(
+            self.typed_pool_size, np.random.default_rng(seed + 2)
+        )
 
-    def _next_word(self) -> int:
-        if len(self.next_pool) == 0:
-            raise IndexError("no next-word examples")
-        if self.next_position >= self.next_order.size:
-            self.next_order = self.rng.permutation(len(self.next_pool))
-            self.next_position = 0
-            self.next_cycles += 1
-        index = int(self.next_pool[self.next_order[self.next_position]])
-        self.next_position += 1
-        return index
+    def _next_items(self, count: int) -> list[int]:
+        if count == 0:
+            return []
+        if self.validation:
+            positions, _cycles = self.next_cycle.take(count)
+            return [
+                int(word)
+                for word in self.next_pool[positions.astype(np.int64)].tolist()
+            ]
+        items: list[int] = []
+        while len(items) < count:
+            # Draw a little more than needed: a held-out word is dropped and
+            # another drawn.  The cycle still visits every training word once.
+            wanted = count - len(items)
+            positions, _cycles = self.next_cycle.take(wanted * 2 + 8)
+            words = positions.astype(np.int64)
+            keep = words[~self.examples.is_val[words]]
+            items.extend(int(word) for word in keep[:wanted].tolist())
+        return items
 
-    def _typed_example(self) -> tuple[int, int]:
-        if len(self.typed_pool) == 0:
-            raise IndexError("no typed examples")
-        if self.typed_position >= self.typed_order.size:
-            self.typed_order = self.rng.permutation(len(self.typed_pool))
-            self.typed_position = 0
-            self.typed_cycles += 1
-        word, prefix = self.typed_pool[self.typed_order[self.typed_position]]
-        self.typed_position += 1
-        return int(word), int(prefix)
+    def _typed_items(self, count: int) -> list[tuple[int, int, int | None]]:
+        if count == 0:
+            return []
+        if self.validation:
+            if len(self.examples.val_typed_pool) == 0:
+                return []
+            rows, _cycles = self.typed_cycle.take(count)
+            return [
+                (int(row[0]), int(row[1]), None)
+                for row in self.examples.val_typed_pool[rows.astype(np.int64)]
+            ]
+        values, cycles = self.typed_cycle.take(count)
+        words, prefixes = self.examples.locate_typed(values)
+        return [
+            (int(word), int(prefix), int(cycle))
+            for word, prefix, cycle in zip(
+                words.tolist(), prefixes.tolist(), cycles.tolist()
+            )
+        ]
 
-    def batch(self, size: int) -> list[tuple[int, int | None]]:
-        """Return ``(word, prefix)`` pairs; ``prefix`` is None for next-word."""
+    def batch(self, size: int) -> list[tuple[int, int | None, int | None]]:
+        """Return ``(word, prefix, epoch)`` triples.
+
+        ``prefix`` and ``epoch`` are None for a next-word example.
+        """
         if size < 1:
             raise ValueError("batch size must be positive")
         typed = int(round(size * self.typed_share))
-        if len(self.typed_pool) == 0:
+        if self.typed_pool_size == 0:
             typed = 0
-        if len(self.next_pool) == 0:
+        if self.training_words == 0:
             typed = size
         typed = min(typed, size)
-        items = [(self._typed_example()) for _ in range(typed)]
-        items.extend((self._next_word(), None) for _ in range(size - typed))
+        items = self._typed_items(typed)
+        remaining = size - len(items)
+        if remaining:
+            items.extend(
+                (word, None, None) for word in self._next_items(remaining)
+            )
         order = self.rng.permutation(len(items))
         return [items[int(index)] for index in order]
 

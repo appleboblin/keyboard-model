@@ -155,6 +155,17 @@ def test_a_cache_built_before_the_content_split_is_refused(cached, tmp_path):
         load_teacher_cache(old, cached.loaded.examples, cached.record)
 
 
+def test_a_cache_built_before_the_stream_format_is_refused(cached, tmp_path):
+    old = tmp_path / "old-format"
+    shutil.copytree(cached.output, old)
+    manifest_path = old / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["examples_format"]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="examples_format"):
+        load_teacher_cache(old, cached.loaded.examples, cached.record)
+
+
 def test_a_cache_holding_held_out_words_is_refused(cached):
     examples = cached.loaded.examples
     every_word_held_out = dataclasses.replace(examples, is_val=np.ones_like(examples.is_val))
