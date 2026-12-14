@@ -339,9 +339,11 @@ def test_a_word_that_shares_a_piece_keeps_its_own_target(examples, built):
     _, tokenizer = built
     word = int(np.flatnonzero(examples.typed_counts)[0])
     own = tokenizer.encode("D")
+    lengths = examples.target_lengths.copy()
+    lengths[word] = 0  # an exception has no stream target
     changed = replace(
         examples,
-        target_lengths=examples.target_lengths.copy(),
+        target_lengths=lengths,
         exception_words=np.asarray([word], dtype=np.int32),
         exception_offsets=np.asarray([0, len(own)], dtype=np.int64),
         exception_targets=np.asarray(own, dtype=np.int32),

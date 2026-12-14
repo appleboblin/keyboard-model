@@ -239,12 +239,15 @@ class Examples:
         return self.tokens[first:start]
 
     def target(self, word: int) -> np.ndarray:
-        exception = self._exception_range(word)
-        if exception is not None:
-            first, stop = exception
-            return self.exception_targets[first:stop]
         start = int(self.word_starts[word])
-        return self.tokens[start : start + int(self.target_lengths[word])]
+        length = int(self.target_lengths[word])
+        if length:
+            return self.tokens[start : start + length]
+        exception = self._exception_range(word)
+        if exception is None:
+            raise ValueError(f"word {word} has no target")
+        first, stop = exception
+        return self.exception_targets[first:stop]
 
     def context_ranges(self, words: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Context start and length for many words, without copying the text."""
