@@ -26,6 +26,7 @@ from typing import Any, Iterator, Sequence
 import numpy as np
 
 from .manifest import read_manifest, sha256_file
+from .sample import text_hash
 from .taps import (
     Layout,
     TapConfig,
@@ -36,6 +37,10 @@ from .taps import (
 )
 
 IGNORE_INDEX = -100
+SPLIT_RULE = "text-hash"
+# ``text-hash`` is the rule training uses now; ``doc-index`` is the older one,
+# kept so a run trained before the change can be scored on its own split.
+SPLIT_RULES = (SPLIT_RULE, "doc-index")
 
 
 @dataclass(frozen=True)
@@ -277,6 +282,30 @@ def _trim_context(text: str, max_chars: int) -> str:
     return window[boundary + 1 :] if boundary >= 0 else window
 
 
+def _is_validation(
+    text: str, doc_index: int, val_every: int, split_rule: str
+) -> bool:
+    """Whether a document is held out, chosen by its content or its position.
+
+    With ``text-hash`` the position in the build would not do: a source with
+    ``repeat > 1`` writes each copy as its own record, so some copies of one
+    document would land in validation and the rest in training (issue #17).
+    Identical text always gives the same hash, so every copy lands on the same
+    side.
+
+    ``doc-index`` is the rule runs trained before #17 used: every
+    ``val_every``-th document by position.  It is kept so those runs can be
+    scored on the split they actually trained with, and it splits copies of a
+    repeated document across both sides.
+    """
+    if not val_every:
+        return False
+    if split_rule == "doc-index":
+        return doc_index % val_every == 0
+    digest = text_hash(text)
+    return int.from_bytes(digest[:8], "big") % val_every == 0
+
+
 def build_examples(
     data_dir: str | Path,
     tokenizer: TokenizerInfo,
@@ -287,13 +316,23 @@ def build_examples(
     max_taps: int = 24,
     max_target_tokens: int = 12,
     val_fraction: float = 0.05,
+    split_rule: str = SPLIT_RULE,
     log: Any = print,
 ) -> Examples:
-    """Read every word of a build and make its next-word and typed examples."""
+    """Read every word of a build and make its next-word and typed examples.
+
+    ``split_rule`` chooses the held-out documents: ``text-hash`` by content,
+    the rule training uses, or ``doc-index`` by position, the rule runs
+    trained before #17 used, so their evaluation rebuilds their own split.
+    """
     if max_context_tokens < 0 or max_taps < 1 or max_target_tokens < 1:
         raise ValueError("context, tap and target limits must be positive")
     if not 0.0 <= val_fraction < 1.0:
         raise ValueError("val_fraction must be in [0, 1)")
+    if split_rule not in SPLIT_RULES:
+        raise ValueError(
+            f"split_rule must be one of {', '.join(SPLIT_RULES)}, not {split_rule!r}"
+        )
 
     data_dir = Path(data_dir)
     manifest = read_manifest(data_dir / "manifest.json")
@@ -321,7 +360,7 @@ def build_examples(
     documents_iter = _read_documents(data_dir)
     for doc_index, _record, text in documents_iter:
         documents += 1
-        validation = bool(val_every and doc_index % val_every == 0)
+        validation = _is_validation(text, doc_index, val_every, split_rule)
         simulation = simulate_text(
             text, layout, tap_config, seed=seed + doc_index
         )
@@ -427,6 +466,7 @@ def build_examples(
         "max_taps": max_taps,
         "max_target_tokens": max_target_tokens,
         "val_fraction": val_fraction,
+        "split_rule": split_rule,
         "words": words,
         "skipped_words": skipped,
         "taps": total_taps,

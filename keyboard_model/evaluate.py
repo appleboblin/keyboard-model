@@ -440,7 +440,11 @@ def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> 
     layout = load_layout(resolved["layout_path"])
     tap_config = load_tap_config(resolved["tap_config_path"])
     # Rebuilding with the run's own settings and seed gives the same split, so
-    # the validation words are ones the model never trained on.
+    # the validation words are ones the model never trained on.  Runs trained
+    # before the split moved to text hashes have no ``split_rule``; they held
+    # out every val_every-th document by position, so score them on that split
+    # rather than the new one, which would hold out documents they trained on.
+    split_rule = manifest["data"].get("split_rule", "doc-index")
     examples = build_examples(
         Path(resolved["data_path"]),
         tokenizer,
@@ -451,6 +455,7 @@ def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> 
         max_taps=int(resolved["max_taps"]),
         max_target_tokens=int(resolved["max_target_tokens"]),
         val_fraction=float(resolved["val_fraction"]),
+        split_rule=split_rule,
     )
     return LoadedRun(
         model, tokenizer, examples, layout, tap_config, checkpoint,

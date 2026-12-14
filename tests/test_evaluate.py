@@ -22,6 +22,8 @@ from keyboard_model.evaluate import (
     make_prompt,
     unseen_pools,
 )
+from keyboard_model.manifest import sha256_file
+from keyboard_model.sample import text_hash
 from test_train import trained  # noqa: F401  (the tiny trained run, a fixture)
 
 
@@ -141,6 +143,61 @@ def test_rates_ignore_case_and_count_the_first_three():
 def test_the_split_is_the_one_the_run_trained_with(loaded, trained):  # noqa: F811
     manifest = json.loads((trained / "manifest.json").read_text(encoding="utf-8"))
     assert len(loaded.examples.val_next_pool) == manifest["data"]["val_next_examples"]
+    assert manifest["data"]["split_rule"] == "text-hash"
+
+
+# Runs trained before the split moved to text hashes held out every second
+# document by position, and their manifests do not say so.  One word per
+# document makes a word index a document index, so the old split is the even
+# word indices and the new one is known from each document's text hash.
+OLD_SPLIT_TEXTS = ["mab", "bleb", "crad", "dap", "fen", "gop", "quz", "vix"]
+
+
+def _run_on(trained, data_dir: Path, path: Path, split_rule: str | None) -> Path:  # noqa: F811
+    """A copy of the trained run whose manifest points at ``data_dir``."""
+    run = path / "run"
+    shutil.copytree(trained, run)
+    manifest_path = run / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["config"]["resolved"]["data_path"] = str(data_dir)
+    manifest["data"]["data"]["manifest_sha256"] = sha256_file(data_dir / "manifest.json")
+    if split_rule is None:
+        manifest["data"].pop("split_rule", None)
+    else:
+        manifest["data"]["split_rule"] = split_rule
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return run
+
+
+def test_a_run_without_a_split_rule_is_scored_on_the_old_split(trained, tmp_path):  # noqa: F811
+    data_dir = _tiny_data_dir(tmp_path, OLD_SPLIT_TEXTS)
+    run = _run_on(trained, data_dir, tmp_path, split_rule=None)
+    loaded = load_run(run, device="cpu")
+
+    assert loaded.examples.word_count == len(OLD_SPLIT_TEXTS)
+    assert loaded.examples.val_next_pool.tolist() == [0, 2, 4, 6]
+
+
+def test_a_run_with_the_content_split_is_scored_on_it(trained, tmp_path):  # noqa: F811
+    data_dir = _tiny_data_dir(tmp_path, OLD_SPLIT_TEXTS)
+    run = _run_on(trained, data_dir, tmp_path, split_rule="text-hash")
+    loaded = load_run(run, device="cpu")
+    expected = [
+        index
+        for index, text in enumerate(OLD_SPLIT_TEXTS)
+        if int.from_bytes(text_hash(text)[:8], "big") % 2 == 0
+    ]
+
+    assert expected != [0, 2, 4, 6], "both rules hold out the same words; the test proves nothing"
+    assert loaded.examples.word_count == len(OLD_SPLIT_TEXTS)
+    assert loaded.examples.val_next_pool.tolist() == expected
+
+
+def test_an_unknown_split_rule_stops_the_evaluation(trained, tmp_path):  # noqa: F811
+    data_dir = _tiny_data_dir(tmp_path, OLD_SPLIT_TEXTS)
+    run = _run_on(trained, data_dir, tmp_path, split_rule="by-coin-flip")
+    with pytest.raises(ValueError, match="split_rule"):
+        load_run(run, device="cpu")
 
 
 def test_only_held_out_words_are_scored(loaded):
@@ -219,6 +276,10 @@ def repeated(loaded, tmp_path_factory):
         max_taps=12,
         max_target_tokens=8,
         val_fraction=0.5,
+        # The content split keeps both copies of a repeated document on the
+        # same side (#17), so there would be nothing for --unseen-only to drop.
+        # These tests need the older positional split, which straddles them.
+        split_rule="doc-index",
         log=lambda *args, **kwargs: None,
     )
 

@@ -256,6 +256,9 @@ def build(
             "docs/ml/CHAT_DATA.md section 1.3.",
             "Documents in a source with repeat > 1 are written once per repeat; "
             "the token target includes repeats.",
+            "Held-out documents are chosen by their text hash, not their "
+            "position, so every copy of a repeated document lands on the same "
+            "side of the split (keyboard_model.data).",
         ],
     }
     write_manifest(output_dir / "manifest.json", manifest)

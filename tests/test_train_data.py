@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import random
 import string
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -169,6 +170,42 @@ def test_validation_words_are_not_in_the_training_pools(examples):
     assert set(examples.typed_pool[:, 0].tolist()) & set(
         examples.val_typed_pool[:, 0].tolist()
     ) == set()
+
+
+def test_copies_of_a_repeated_document_land_on_the_same_side(built, tmp_path):
+    _, tokenizer = built
+    config = load_config(CONFIG)
+    source = config.sources[0]
+    # A small target stops the build after one document, so every word in the
+    # build is the same document copied three times.
+    repeated = replace(config, sources=(replace(source, repeat=3, tokens=120),))
+    data_dir = tmp_path / "repeated"
+    manifest = build(repeated, data_dir, scale=1.0, max_shard_bytes=4096)
+    assert manifest["total"]["unique_documents"] == 1
+    assert manifest["total"]["documents"] == 3
+    examples = build_examples(
+        data_dir,
+        tokenizer,
+        load_layout(LAYOUT),
+        load_tap_config(TAPS),
+        seed=1234,
+        max_context_tokens=16,
+        max_taps=12,
+        max_target_tokens=8,
+        val_fraction=0.25,
+    )
+
+    # Every copy gives the same context and target for each word position, so
+    # a group is that position in each of the three copies.
+    groups: dict[tuple[bytes, bytes], list[bool]] = {}
+    for word in range(examples.word_count):
+        key = (examples.context(word).tobytes(), examples.target(word).tobytes())
+        groups.setdefault(key, []).append(bool(examples.is_val[word]))
+
+    assert groups
+    assert all(len(labels) % 3 == 0 for labels in groups.values())
+    assert any(len(labels) >= 3 for labels in groups.values())
+    assert all(len(set(labels)) == 1 for labels in groups.values())
 
 
 def test_context_is_cut_to_the_configured_length(built):
