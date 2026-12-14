@@ -111,7 +111,7 @@ else
   fi
   resume=0
   if [ -f "$RUN/manifest.json" ]; then
-    if compgen -G "$RUN/*.pt" >/dev/null; then
+    if ls -- "$RUN"/*.pt >/dev/null 2>&1; then
       resume=1
     else
       log "ERROR: $RUN has a manifest but no checkpoint; cannot resume"
@@ -158,7 +158,7 @@ if [ ! -f "$BEST" ]; then
   exit 1
 fi
 
-if ! compgen -G "$RUN/gguf/model-q*.gguf" >/dev/null; then
+if ! ls -- "$RUN"/gguf/model-q*.gguf >/dev/null 2>&1; then
   wait_for_gpu
   log "exporting the best checkpoint to a GGUF: $BEST"
   if ! run_child 1 python -m keyboard_model.export --run "$RUN" --checkpoint "$BEST"; then
