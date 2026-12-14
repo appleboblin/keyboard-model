@@ -195,12 +195,17 @@ class TypingError:
 
 @dataclass(frozen=True)
 class WordTaps:
-    """The original word, its taps, the level used and the errors applied."""
+    """The original word, its taps, the level used and the errors applied.
+
+    ``letter_offsets`` has one entry per letter plus the end, so the taps a
+    typed prefix covers can be sliced without re-simulating the word.
+    """
 
     target: str
     level: str
     taps: tuple[Tap, ...]
     errors: tuple[TypingError, ...]
+    letter_offsets: tuple[int, ...] = ()
 
     def reading(self, layout: Layout) -> str:
         """The nearest key to each tap, in order."""
@@ -436,9 +441,11 @@ def simulate_word(
                 errors.append(TypingError("swap", index, f"{first}/{second}"))
 
     taps: list[Tap] = []
+    letter_offsets = [0]
     for index, letter in enumerate(letters):
         if level.drop > 0 and rng.random() < level.drop:
             errors.append(TypingError("drop", index, letter))
+            letter_offsets.append(len(taps))
             continue
 
         doubled = level.double > 0 and rng.random() < level.double
@@ -458,12 +465,14 @@ def simulate_word(
                     aim=aim,
                 )
             )
+        letter_offsets.append(len(taps))
 
     return WordTaps(
         target=target,
         level=level.name,
         taps=tuple(taps),
         errors=tuple(errors),
+        letter_offsets=tuple(letter_offsets),
     )
 
 

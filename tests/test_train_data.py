@@ -20,7 +20,7 @@ from keyboard_model.data import (
     load_tokenizer,
 )
 from keyboard_model.download import build
-from keyboard_model.taps import blend, load_layout, load_tap_config, simulate_word
+from keyboard_model.taps import WORD_RE, blend, load_layout, load_tap_config, simulate_word
 from keyboard_model.tokenizer import train
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -65,10 +65,10 @@ def examples(built):
 def test_a_fresh_build_has_both_kinds_of_example(examples):
     assert examples.word_count > 0
     assert len(examples.next_pool) > 0
-    assert len(examples.typed_pool) > 0
+    assert examples.typed_examples > 0
     assert examples.stats["next_examples"] == len(examples.next_pool)
-    assert examples.stats["typed_examples"] == len(examples.typed_pool)
-    assert examples.stats["taps"] > 0
+    assert examples.stats["typed_examples"] == examples.typed_examples
+    assert examples.stats["tokens"] > 0
 
 
 def test_next_word_example_has_context_then_the_target(examples, built):
@@ -91,7 +91,7 @@ def test_next_word_example_has_context_then_the_target(examples, built):
     assert tokenizer.decode(target[:-1])
 
 
-def test_typed_example_stops_after_any_number_of_taps(examples, built):
+def test_typed_example_stops_after_the_taps_of_its_letters(examples, built):
     _, tokenizer = built
     for pair in examples.val_typed_pool[:20]:
         word, prefix = int(pair[0]), int(pair[1])
@@ -103,18 +103,28 @@ def test_typed_example_stops_after_any_number_of_taps(examples, built):
         assert tokenizer.typed_end_id in example.input_ids
         start = example.input_ids.index(tokenizer.typed_start_id)
         end = example.input_ids.index(tokenizer.typed_end_id)
-        assert len(example.tap_positions) == prefix
-        assert end - start - 1 == prefix
+        taps = len(example.tap_positions)
+        assert end - start - 1 == taps
+        assert len(example.tap_ids) == taps
+        assert taps <= examples.max_taps
         assert example.input_ids[end + 1 :] == tuple(target)
         assert example.labels[end + 1 :] == tuple(target)
         assert all(
             value == IGNORE_INDEX for value in example.labels[: end + 1]
         )
-        assert len(example.tap_ids) == prefix
-        assert len(example.tap_ids[0]) == BLEND_K
-        assert all(
-            abs(sum(row) - 1.0) < 1e-6 for row in example.tap_weights
+        if taps:
+            assert len(example.tap_ids[0]) == BLEND_K
+            assert all(
+                abs(sum(row) - 1.0) < 1e-6 for row in example.tap_weights
+            )
+        # A longer prefix keeps the taps the shorter one had.
+        letters = sum(
+            char.isalpha() for char in tokenizer.decode(examples.target(word).tolist())
         )
+        longer = min(prefix + 1, letters, examples.max_taps)
+        if longer > prefix:
+            next_example = examples.example(tokenizer, word, longer)
+            assert next_example.tap_ids[:taps] == example.tap_ids
 
 
 def test_targets_keep_contractions_and_taps_omit_the_apostrophe(built, tmp_path):
@@ -157,7 +167,7 @@ def test_targets_keep_contractions_and_taps_omit_the_apostrophe(built, tmp_path)
     }
     assert words["I'm"] is not None
     contraction = words["I'm"]
-    assert examples.tap_count(contraction) == 2
+    assert examples.typed_counts[contraction] == 2
     target = tuple(examples.target(contraction).tolist())
     assert tokenizer.decode(target) == "I'm"
     assert examples.example(tokenizer, contraction).input_ids[-len(target) - 1 :] == (*target, tokenizer.eos_id)
@@ -167,9 +177,8 @@ def test_validation_words_are_not_in_the_training_pools(examples):
     train_words = set(int(word) for word in examples.next_pool)
     val_words = set(int(word) for word in examples.val_next_pool)
     assert train_words & val_words == set()
-    assert set(examples.typed_pool[:, 0].tolist()) & set(
-        examples.val_typed_pool[:, 0].tolist()
-    ) == set()
+    typed_train_words = set(int(word) for word in np.flatnonzero(examples.typed_counts))
+    assert typed_train_words & set(int(word) for word in examples.val_next_pool) == set()
 
 
 def test_copies_of_a_repeated_document_land_on_the_same_side(built, tmp_path):
@@ -221,14 +230,14 @@ def test_context_is_cut_to_the_configured_length(built):
         max_target_tokens=8,
         val_fraction=0.1,
     )
-    lengths = np.diff(short.context_offsets)
+    lengths = short.context_ranges(np.arange(short.word_count))[1]
     assert int(lengths.max()) <= 3
 
 
 def test_sampler_mixes_the_configured_share(examples):
     sampler = ExampleSampler(examples, typed_share=0.5, seed=10)
     batch = sampler.batch(20)
-    assert sum(prefix is not None for _, prefix in batch) == 10
+    assert sum(prefix is not None for _, prefix, _epoch in batch) == 10
     assert batch == ExampleSampler(
         examples, typed_share=0.5, seed=10
     ).batch(20)
@@ -237,11 +246,23 @@ def test_sampler_mixes_the_configured_share(examples):
 def test_sampler_returns_to_the_start_of_a_pool(examples):
     sampler = ExampleSampler(examples, typed_share=1.0, seed=11)
     seen = set()
-    count = len(examples.typed_pool)
+    count = examples.typed_examples
     for _ in range(count):
-        word, prefix = sampler.batch(1)[0]
+        word, prefix, epoch = sampler.batch(1)[0]
+        assert epoch == 0
         seen.add((word, prefix))
     assert len(seen) == count
+
+
+def test_next_word_cycle_covers_every_training_word(examples):
+    sampler = ExampleSampler(examples, typed_share=0.0, seed=12)
+    wanted = examples.training_word_count
+    seen: list[int] = []
+    while len(seen) < wanted:
+        seen.extend(word for word, _prefix, _epoch in sampler.batch(1))
+    assert len(seen) == wanted
+    assert len(set(seen)) == wanted
+    assert set(seen) == set(examples.next_pool.tolist())
 
 
 def test_batched_blend_matches_the_scalar_blend():
@@ -272,3 +293,76 @@ def test_batched_blend_matches_the_scalar_blend():
         assert batched.keys() == scalar.keys()
         for letter in scalar:
             assert batched[letter] == pytest.approx(scalar[letter], abs=1e-6)
+
+
+def test_the_stream_holds_one_copy_of_each_document(examples, built):
+    data_dir, tokenizer = built
+    expected_tokens = 0
+    expected_words: set[str] = set()
+    for shard in sorted((data_dir / "shards").glob("*.jsonl")):
+        for line in shard.read_text(encoding="utf-8").splitlines():
+            text = json.loads(line)["text"]
+            expected_tokens += len(tokenizer.encode(text))
+            expected_words.update(WORD_RE.findall(text))
+
+    assert examples.tokens.size == expected_tokens
+    assert examples.doc_offsets[-1] == expected_tokens
+    decoded = {
+        tokenizer.decode(examples.target(word).tolist())
+        for word in range(examples.word_count)
+    }
+    assert decoded
+    assert decoded <= expected_words
+
+
+def test_training_taps_change_between_epochs_and_held_out_taps_do_not(examples, built):
+    _, tokenizer = built
+    training_word = next(
+        int(word)
+        for word in np.flatnonzero(examples.typed_counts >= 4)
+        if len(examples.example(tokenizer, int(word), 1).tap_ids) > 0
+    )
+    first = examples.example(tokenizer, training_word, 1, epoch=0)
+    again = examples.example(tokenizer, training_word, 1, epoch=0)
+    later = examples.example(tokenizer, training_word, 1, epoch=1)
+    assert first == again
+    assert first.tap_weights != later.tap_weights
+
+    # A held-out word keeps the taps it had in every epoch, so validation and
+    # evaluation compare runs on the same input.
+    held_out = replace(examples, is_val=examples.is_val.copy())
+    held_out.is_val[training_word] = True
+    fixed = held_out.example(tokenizer, training_word, 1, epoch=0)
+    assert fixed == held_out.example(tokenizer, training_word, 1, epoch=9)
+
+
+def test_typed_lookup_uses_the_prefix_counts(examples):
+    indices = np.arange(examples.typed_examples, dtype=np.int64)
+    words, prefixes = examples.locate_typed(indices)
+    assert np.all(~examples.is_val[words])
+    assert np.all(prefixes >= 1)
+    assert np.all(prefixes <= examples.typed_counts[words])
+    pairs = np.stack((words, prefixes), axis=1)
+    assert np.unique(pairs, axis=0).shape[0] == len(indices)
+
+
+def test_a_word_that_shares_a_piece_keeps_its_own_target(examples, built):
+    _, tokenizer = built
+    word = int(np.flatnonzero(examples.typed_counts)[0])
+    own = tokenizer.encode("D")
+    lengths = examples.target_lengths.copy()
+    lengths[word] = 0  # an exception has no stream target
+    changed = replace(
+        examples,
+        target_lengths=lengths,
+        exception_words=np.asarray([word], dtype=np.int32),
+        exception_offsets=np.asarray([0, len(own)], dtype=np.int64),
+        exception_targets=np.asarray(own, dtype=np.int32),
+    )
+
+    assert changed.target(word).tolist() == own
+    assert changed.word_text(tokenizer, word) == "D"
+    example = changed.example(tokenizer, word)
+    assert example.labels[-len(own) - 1 :] == (*own, tokenizer.eos_id)
+    _starts, _lengths, exceptions = changed.target_ranges(np.asarray([word]))
+    assert exceptions.tolist() == [True]

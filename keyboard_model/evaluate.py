@@ -216,13 +216,15 @@ _WORD_HASH_TARGET_LENGTH = 0x4F1BBCDCBFA54001
 _WORD_HASH_CHUNK = 200_000
 
 
-def _segment_hashes(flat: np.ndarray, offsets: np.ndarray, words: np.ndarray) -> np.ndarray:
-    """A polynomial hash of each word's segment of ``flat``, one per word."""
-    starts = offsets[words]
-    lengths = offsets[words + 1] - starts
+def _range_hashes(
+    flat: np.ndarray, starts: np.ndarray, lengths: np.ndarray
+) -> np.ndarray:
+    """A polynomial hash of ``lengths[i]`` values of ``flat`` from ``starts[i]``."""
+    starts = np.asarray(starts, dtype=np.int64)
+    lengths = np.asarray(lengths, dtype=np.int64)
     width = int(lengths.max()) if lengths.size else 0
     if width == 0:
-        return np.zeros(len(words), dtype=np.uint64)
+        return np.zeros(len(starts), dtype=np.uint64)
     powers = np.array(
         [pow(_WORD_HASH_BASE, position, 1 << 64) for position in range(width)],
         dtype=np.uint64,
@@ -235,7 +237,7 @@ def _segment_hashes(flat: np.ndarray, offsets: np.ndarray, words: np.ndarray) ->
     # Padding is left as zero and out of the sum, so a word's hash does not
     # depend on the longest word in its chunk (which differs between the
     # training and held-out sides, and would stop identical pairs matching).
-    padded = np.zeros((len(words), width), dtype=np.uint64)
+    padded = np.zeros((len(starts), width), dtype=np.uint64)
     padded[inside] = values[inside] + 1
     return (padded * powers).sum(axis=1, dtype=np.uint64)
 
@@ -251,10 +253,21 @@ def _word_hashes(examples: Any, words: np.ndarray) -> np.ndarray:
     hashes = np.empty(words.size, dtype=np.uint64)
     for start in range(0, words.size, _WORD_HASH_CHUNK):
         chunk = words[start : start + _WORD_HASH_CHUNK]
-        context_lengths = examples.context_offsets[chunk + 1] - examples.context_offsets[chunk]
-        target_lengths = examples.target_offsets[chunk + 1] - examples.target_offsets[chunk]
-        context_hashes = _segment_hashes(examples.contexts, examples.context_offsets, chunk)
-        target_hashes = _segment_hashes(examples.targets, examples.target_offsets, chunk)
+        context_starts, context_lengths = examples.context_ranges(chunk)
+        target_starts, target_lengths, exceptions = examples.target_ranges(chunk)
+        context_hashes = _range_hashes(examples.tokens, context_starts, context_lengths)
+        target_hashes = _range_hashes(examples.tokens, target_starts, target_lengths)
+        if exceptions.any():
+            # A word sharing a piece with the text around it keeps its own
+            # pieces; hash those, and use their real length.
+            target_lengths = target_lengths.copy()
+            empty = np.zeros(1, dtype=np.int64)
+            for position in np.flatnonzero(exceptions):
+                target = np.asarray(examples.target(int(chunk[position])), dtype=np.int64)
+                target_hashes[position] = _range_hashes(
+                    target, empty, np.asarray([target.size], dtype=np.int64)
+                )[0]
+                target_lengths[position] = target.size
         hashes[start : start + len(chunk)] = (
             context_hashes * _WORD_HASH_CONTEXT
             ^ target_hashes * _WORD_HASH_TARGET

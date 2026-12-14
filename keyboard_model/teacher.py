@@ -32,6 +32,7 @@ import torch
 import torch.nn.functional as F
 
 from .data import (
+    EXAMPLES_FORMAT,
     IGNORE_INDEX,
     SPLIT_RULE,
     Examples,
@@ -141,9 +142,26 @@ def build_teacher_cache(
     record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
-    pool = np.asarray(examples.next_pool, dtype=np.int64)
     rng = np.random.default_rng(seed)
-    chosen = np.sort(rng.choice(pool, size=min(contexts, len(pool)), replace=False))
+    want = min(contexts, examples.training_word_count)
+    if examples.training_word_count <= max(want * 8, 1_000_000):
+        # A small build can afford the index array; replace=False keeps the
+        # cache to one row per context.
+        pool = np.flatnonzero(~examples.is_val)
+        chosen = np.sort(rng.choice(pool, size=want, replace=False))
+    else:
+        # A full build's index array would be gigabytes.  Draw words and drop
+        # the held-out ones; duplicates in a sample this large are negligible
+        # and np.unique removes them.
+        parts: list[np.ndarray] = []
+        chosen = np.zeros(0, dtype=np.int64)
+        while chosen.size < want:
+            need = want - chosen.size
+            candidates = rng.integers(0, examples.word_count, size=need * 2 + 16)
+            candidates = candidates[~examples.is_val[candidates]]
+            parts.append(candidates)
+            chosen = np.unique(np.concatenate(parts))[:want]
+        chosen = np.sort(chosen)
     texts = [tokenizer.decode(examples.context(int(w)).tolist()) for w in chosen]
     keep = np.asarray([bool(text.strip()) for text in texts])
     chosen = chosen[keep]
@@ -266,6 +284,7 @@ def cache_record(
     return {
         "data_manifest_sha256": sha256_file(data_path / "manifest.json"),
         "tokenizer_sha256": tokenizer.model_sha256,
+        "examples_format": EXAMPLES_FORMAT,
         "split_rule": SPLIT_RULE,
         "split_seed": seed,
         "context_tokens": context_tokens,

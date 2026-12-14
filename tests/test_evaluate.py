@@ -38,7 +38,7 @@ def test_the_prompt_is_the_training_frame_without_the_word(loaded):
     example = examples.example(tokenizer, word, prefix)
     word_and_end = len(examples.target(word)) + 1
 
-    tap_ids, tap_weights = examples.taps(word, prefix)
+    tap_ids, tap_weights = examples.taps(tokenizer, word, prefix)
     prompt = make_prompt(tokenizer, examples.context(word), tap_ids, tap_weights)
     assert prompt.input_ids == example.input_ids[:-word_and_end]
     assert prompt.tap_positions == example.tap_positions
@@ -303,7 +303,9 @@ def test_unseen_pools_drop_the_held_out_copy_of_a_repeated_document(repeated):
     examples = repeated
     dropped_words, kept_words = _repeat_split(examples)
     assert dropped_words, "the build has no held-out copy of the repeated document"
-    lengths = np.diff(examples.target_offsets)
+    lengths = np.asarray(
+        [len(examples.target(word)) for word in range(examples.word_count)]
+    )
     assert lengths[~examples.is_val].max() > lengths[examples.is_val].max()
 
     next_pool, typed_pool, dropped = unseen_pools(examples)

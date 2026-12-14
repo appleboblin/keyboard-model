@@ -65,7 +65,23 @@ PY
 }
 
 teacher_cache_ready() {
-  [ -f "$1/manifest.json" ] && [ -f "$1/teacher.npz" ]
+  [ -f "$1/manifest.json" ] && [ -f "$1/teacher.npz" ] || return 1
+  # The examples format is part of the cache key now: an old cache holds
+  # contexts that training no longer builds, so rebuild it instead of failing
+  # inside the run.
+  python - "$1/manifest.json" <<'PY'
+import json
+import sys
+
+from keyboard_model.data import EXAMPLES_FORMAT
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        manifest = json.load(handle)
+except (OSError, ValueError):
+    raise SystemExit(1)
+raise SystemExit(0 if manifest.get("examples_format") == EXAMPLES_FORMAT else 1)
+PY
 }
 
 build_teacher() {

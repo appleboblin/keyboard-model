@@ -15,13 +15,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import multiprocessing
 import os
 import queue
 import random
+import signal
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -323,10 +326,151 @@ class BatchPrefetcher:
             raise self._error
 
 
+PREFETCH_ERROR = "__prefetch_error__"
+
+
+def fork_available() -> bool:
+    """Whether this platform can fork a batch builder that shares the arrays."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        multiprocessing.get_context("fork")
+    except ValueError:
+        return False
+    return True
+
+
+def _die_with_parent(parent_pid: int) -> None:
+    """Ask the kernel to terminate this process when its parent dies.
+
+    The worker's ``os.getppid()`` checks cover the same case; this also closes
+    the window while the worker is inside one build.
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        # PR_SET_PDEATHSIG: send this signal when the parent thread dies.
+        if libc.prctl(1, signal.SIGTERM) != 0:
+            return
+    except (AttributeError, OSError):
+        return
+    if os.getppid() != parent_pid:
+        # The parent died between the fork and the prctl call.
+        os._exit(1)
+
+
+def _prefetch_worker(
+    make: Any,
+    batches: Any,
+    errors: Any,
+    stop: Any,
+    parent_pid: int,
+) -> None:
+    """Build batches in a child process, one ahead of the training loop.
+
+    The child is forked before the GPU is initialized, so it inherits the
+    examples arrays copy-on-write and never touches CUDA.  Running the Python
+    tap simulation here keeps its GIL out of the parent's GPU launches.  The
+    items are the raw examples; the parent collates them, which is a few
+    milliseconds of tensor work rather than pickling whole batches through
+    the queue.
+
+    The child must not outlive its parent: ``kill`` (SIGTERM) kills the parent
+    without running its cleanup, so the checks below stop the builder even
+    when ``close`` never runs.
+    """
+    # The parent's SIGTERM handler would raise here instead of letting the
+    # kernel's parent-death signal end this process.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _die_with_parent(parent_pid)
+    try:
+        while not stop.is_set() and os.getppid() == parent_pid:
+            item = make()
+            while not stop.is_set() and os.getppid() == parent_pid:
+                try:
+                    batches.put(item, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+    except BaseException as error:  # handed to the training process
+        errors.put(f"{type(error).__name__}: {error}\n{traceback.format_exc()}")
+        while not stop.is_set() and os.getppid() == parent_pid:
+            try:
+                batches.put(PREFETCH_ERROR, timeout=0.1)
+                break
+            except queue.Full:
+                continue
+
+
+class ProcessPrefetcher:
+    """Builds batches in a separate process, so the main process keeps the GIL.
+
+    A thread that spends most of each step in Python (the tap simulation and
+    example construction) competes with the GPU launches for the GIL; on the
+    1% build that cost about a fifth of the training rate.  A forked child
+    shares the build's arrays without copying them and fills the queue while
+    the parent runs the model.
+    """
+
+    def __init__(self, make: Any, depth: int = 2) -> None:
+        context = multiprocessing.get_context("fork")
+        self._batches = context.Queue(maxsize=depth)
+        self._errors = context.Queue(maxsize=1)
+        self._stop = context.Event()
+        self._error: str | None = None
+        self._process = context.Process(
+            target=_prefetch_worker,
+            args=(
+                make,
+                self._batches,
+                self._errors,
+                self._stop,
+                os.getpid(),
+            ),
+            daemon=True,
+        )
+        self._process.start()
+
+    def next(self) -> Any:
+        item = self._batches.get()
+        if item == PREFETCH_ERROR:
+            self._error = self._errors.get(timeout=5)
+            raise RuntimeError(self._error)
+        return item
+
+    def close(self, check: bool = True) -> None:
+        """Stop the child.  With ``check``, surface an error it hit even if the
+        loop ended before reaching the failed batch."""
+        self._stop.set()
+        self._process.join(timeout=5)
+        if self._process.is_alive():
+            self._process.terminate()
+            self._process.join(timeout=5)
+        if self._error is None:
+            try:
+                self._error = self._errors.get(timeout=0.2)
+            except queue.Empty:
+                pass
+        if check and self._error is not None:
+            raise RuntimeError(self._error)
+
+
+def make_prefetcher(make: Any, depth: int = 2) -> Any:
+    """A process prefetcher where fork works, a thread otherwise."""
+    if fork_available():
+        return ProcessPrefetcher(make, depth)
+    return BatchPrefetcher(make, depth)
+
+
 def collate(
     examples: Sequence[TrainingExample], pad_id: int
 ) -> dict[str, torch.Tensor]:
-    """Pad a list of examples into tensors for one step."""
+    """Pad a list of examples into tensors for one step.
+
+    Build the arrays with numpy and wrap them once; creating a tensor per
+    example and per tap was several milliseconds of the step.
+    """
     batch = len(examples)
     length = max(len(example) for example in examples)
     taps = max((len(example.tap_positions) for example in examples), default=0)
@@ -336,32 +480,33 @@ def collate(
         if example.tap_ids:
             blend = max(blend, len(example.tap_ids[0]))
 
-    input_ids = torch.full((batch, length), pad_id, dtype=torch.long)
-    labels = torch.full((batch, length), IGNORE_INDEX, dtype=torch.long)
-    tap_positions = torch.zeros((batch, taps), dtype=torch.long)
-    tap_mask = torch.zeros((batch, taps), dtype=torch.bool)
-    tap_ids = torch.zeros((batch, taps, blend), dtype=torch.long)
-    tap_weights = torch.zeros((batch, taps, blend), dtype=torch.float32)
-    lengths = torch.zeros(batch, dtype=torch.long)
+    input_ids = np.full((batch, length), pad_id, dtype=np.int64)
+    labels = np.full((batch, length), IGNORE_INDEX, dtype=np.int64)
+    tap_positions = np.zeros((batch, taps), dtype=np.int64)
+    tap_mask = np.zeros((batch, taps), dtype=bool)
+    tap_ids = np.zeros((batch, taps, blend), dtype=np.int64)
+    tap_weights = np.zeros((batch, taps, blend), dtype=np.float32)
+    lengths = np.zeros(batch, dtype=np.int64)
 
     for row, example in enumerate(examples):
         length_here = len(example)
-        input_ids[row, :length_here] = torch.tensor(example.input_ids)
-        labels[row, :length_here] = torch.tensor(example.labels)
+        input_ids[row, :length_here] = example.input_ids
+        labels[row, :length_here] = example.labels
         lengths[row] = length_here
-        for column, position in enumerate(example.tap_positions):
-            tap_positions[row, column] = position
-            tap_mask[row, column] = True
-            tap_ids[row, column] = torch.tensor(example.tap_ids[column])
-            tap_weights[row, column] = torch.tensor(example.tap_weights[column])
+        count = len(example.tap_positions)
+        if count:
+            tap_positions[row, :count] = example.tap_positions
+            tap_mask[row, :count] = True
+            tap_ids[row, :count] = example.tap_ids
+            tap_weights[row, :count] = example.tap_weights
     return {
-        "input_ids": input_ids,
-        "labels": labels,
-        "tap_positions": tap_positions,
-        "tap_mask": tap_mask,
-        "tap_ids": tap_ids,
-        "tap_weights": tap_weights,
-        "lengths": lengths,
+        "input_ids": torch.from_numpy(input_ids),
+        "labels": torch.from_numpy(labels),
+        "tap_positions": torch.from_numpy(tap_positions),
+        "tap_mask": torch.from_numpy(tap_mask),
+        "tap_ids": torch.from_numpy(tap_ids),
+        "tap_weights": torch.from_numpy(tap_weights),
+        "lengths": torch.from_numpy(lengths),
     }
 
 
@@ -569,36 +714,91 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 config.max_taps, config.max_target_tokens, config.val_fraction,
             ),
         )
-    if len(examples.next_pool) == 0 or len(examples.typed_pool) == 0:
+    if examples.training_word_count == 0 or examples.typed_examples == 0:
         raise RuntimeError("the build produced no training examples")
 
     random.seed(config.seed)
     np.random.seed(config.seed)
     torch.manual_seed(config.seed)
-    device = choose_device(config.device)
-    if device.type == "cuda":
-        torch.cuda.manual_seed_all(config.seed)
-        torch.cuda.reset_peak_memory_stats()
-    torch.set_float32_matmul_precision("high")
-    # CPU autocast is disabled below, so a CPU run trains in float32 whatever
-    # the config asks for; the manifest records the dtype actually used.
-    effective_dtype = (
-        "bfloat16"
-        if device.type == "cuda" and config.dtype == "bfloat16"
-        else "float32"
-    )
-
-    model = KeyboardModel(config.model).to(device)
-    model.train()
-    optimizer = torch.optim.AdamW(
-        model.parameters(),
-        lr=config.learning_rate,
-        betas=(0.9, 0.95),
-        weight_decay=config.weight_decay,
-    )
     sampler = ExampleSampler(
         examples, typed_share=config.typed_share, seed=config.seed
     )
+    # Only the prefetch process draws from these, so batches stay reproducible.
+    teacher_rng = np.random.default_rng(config.seed + 1)
+
+    def make_examples() -> tuple[list[TrainingExample], dict[str, Any] | None]:
+        specs = sampler.batch(config.batch_size)
+        items = [
+            examples.example(tokenizer, word, prefix, epoch=epoch)
+            for word, prefix, epoch in specs
+        ]
+        extra = None
+        if teacher is not None:
+            rows: list[TrainingExample] = []
+            slots: list[int] = []
+            probs: list[np.ndarray] = []
+            for word, prefix, _epoch in specs:
+                if prefix is not None or teacher_rng.random() >= config.teacher_share:
+                    continue
+                found = teacher.candidates(word)
+                if found is None:
+                    continue
+                spelled, word_probs = found
+                for slot, row in enumerate(candidate_rows(examples, tokenizer, word, spelled)):
+                    if row is not None:
+                        rows.append(row)
+                        slots.append(len(probs) * teacher.top + slot)
+                probs.append(word_probs)
+            if rows:
+                extra = {
+                    "rows": rows,
+                    "slots": slots,
+                    "probs": np.stack(probs),
+                }
+        return items, extra
+
+    def collate_examples(
+        raw: tuple[list[TrainingExample], dict[str, Any] | None],
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
+        items, extra = raw
+        cpu_batch = collate(items, tokenizer.pad_id)
+        cpu_extra = None
+        if extra is not None:
+            cpu_extra = collate(extra["rows"], tokenizer.pad_id)
+            cpu_extra["slots"] = torch.tensor(extra["slots"], dtype=torch.long)
+            cpu_extra["probs"] = torch.tensor(extra["probs"], dtype=torch.float32)
+        return cpu_batch, cpu_extra
+
+    # Start the builder before the GPU is initialized: a forked child inherits
+    # the examples arrays copy-on-write and its Python work stays out of the
+    # parent's GIL, so the batch build overlaps the GPU step instead of
+    # serialising with it.
+    prefetcher = make_prefetcher(make_examples)
+    try:
+        device = choose_device(config.device)
+        if device.type == "cuda":
+            torch.cuda.manual_seed_all(config.seed)
+            torch.cuda.reset_peak_memory_stats()
+        torch.set_float32_matmul_precision("high")
+        # CPU autocast is disabled below, so a CPU run trains in float32 whatever
+        # the config asks for; the manifest records the dtype actually used.
+        effective_dtype = (
+            "bfloat16"
+            if device.type == "cuda" and config.dtype == "bfloat16"
+            else "float32"
+        )
+
+        model = KeyboardModel(config.model).to(device)
+        model.train()
+        optimizer = torch.optim.AdamW(
+            model.parameters(),
+            lr=config.learning_rate,
+            betas=(0.9, 0.95),
+            weight_decay=config.weight_decay,
+        )
+    except BaseException:
+        prefetcher.close(check=False)
+        raise
     autocast_kwargs = {
         "device_type": device.type,
         "dtype": torch.bfloat16,
@@ -719,41 +919,11 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         f"{config.name}: {model.parameter_count():,} parameters on {manifest['device']['name']}"
     )
     print(
-        f"  {len(examples.next_pool):,} next-word and "
-        f"{len(examples.typed_pool):,} typed examples; "
+        f"  {examples.training_word_count:,} next-word and "
+        f"{examples.typed_examples:,} typed examples; "
         f"batch {config.batch_size}, typed share {config.typed_share:.2f}"
     )
 
-    # Only the prefetch thread draws from this, so batches stay reproducible.
-    teacher_rng = np.random.default_rng(config.seed + 1)
-
-    def make_batch() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
-        specs = sampler.batch(config.batch_size)
-        items = [examples.example(tokenizer, word, prefix) for word, prefix in specs]
-        extra = None
-        if teacher is not None:
-            rows: list[TrainingExample] = []
-            slots: list[int] = []
-            probs: list[np.ndarray] = []
-            for word, prefix in specs:
-                if prefix is not None or teacher_rng.random() >= config.teacher_share:
-                    continue
-                found = teacher.candidates(word)
-                if found is None:
-                    continue
-                spelled, word_probs = found
-                for slot, row in enumerate(candidate_rows(examples, tokenizer, word, spelled)):
-                    if row is not None:
-                        rows.append(row)
-                        slots.append(len(probs) * teacher.top + slot)
-                probs.append(word_probs)
-            if rows:
-                extra = collate(rows, tokenizer.pad_id)
-                extra["slots"] = torch.tensor(slots, dtype=torch.long)
-                extra["probs"] = torch.tensor(np.stack(probs), dtype=torch.float32)
-        return collate(items, tokenizer.pad_id), extra
-
-    prefetcher = BatchPrefetcher(make_batch)
     try:
         while True:
             elapsed = time.monotonic() - train_started
@@ -774,7 +944,8 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             for group in optimizer.param_groups:
                 group["lr"] = rate
 
-            cpu_batch, cpu_extra = prefetcher.next()
+            raw = prefetcher.next()
+            cpu_batch, cpu_extra = collate_examples(raw)
             batch = to_device(cpu_batch, device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(**autocast_kwargs):
@@ -1009,7 +1180,15 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _terminate(signum: int, _frame: Any) -> None:
+    """Turn SIGTERM into an exception, so the run closes its builder."""
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Without this, SIGTERM kills the process before ``run`` can close the
+    # forked prefetcher, and the child is left holding the build's memory.
+    signal.signal(signal.SIGTERM, _terminate)
     args = parse_args(argv)
     config = apply_overrides(load_run_config(args.config), args)
     return run(config, args)
