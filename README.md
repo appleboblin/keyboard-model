@@ -78,7 +78,7 @@ python -m keyboard_model.train --run runs/smoke --resume
 
 # The full 24-hour run in configs/full.toml, then export and score its best
 # checkpoint on 5,000 held-out words. Starting it needs the owner's go.
-bash scripts/full_run.sh
+nix develop --command bash scripts/full_run.sh
 
 # Write next-word and typo examples from the checkpoint.
 python -m keyboard_model.predict --run runs/smoke --device cuda

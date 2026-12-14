@@ -1620,8 +1620,9 @@ class _Tee:
 
     The file is not opened until something is printed.  That matters for a
     new run: the log lives in the run directory, and training refuses a run
-    directory that already holds files, so the log must appear after that
-    check.
+    directory that already holds files, so log creation must come after that
+    check.  The file's parent directory must exist; nothing here creates it,
+    so a mistyped log path cannot quietly create a run directory either.
     """
 
     def __init__(self, stream: Any, path: Path) -> None:
@@ -1631,7 +1632,6 @@ class _Tee:
 
     def _file(self) -> Any:
         if self._handle is None:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
             self._handle = self._path.open("a", encoding="utf-8", buffering=1)
         return self._handle
 
@@ -1656,10 +1656,10 @@ def main(argv: list[str] | None = None) -> int:
     # forked prefetcher, and the child is left holding the build's memory.
     signal.signal(signal.SIGTERM, _terminate)
     args = parse_args(argv)
+    config = apply_overrides(load_run_config(args.config), args)
     if args.log is not None:
         sys.stdout = _Tee(sys.stdout, args.log)
         sys.stderr = _Tee(sys.stderr, args.log)
-    config = apply_overrides(load_run_config(args.config), args)
     return run(config, args)
 
 
