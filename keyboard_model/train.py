@@ -19,6 +19,7 @@ import multiprocessing
 import os
 import queue
 import random
+import signal
 import subprocess
 import sys
 import threading
@@ -339,11 +340,32 @@ def fork_available() -> bool:
     return True
 
 
+def _die_with_parent(parent_pid: int) -> None:
+    """Ask the kernel to terminate this process when its parent dies.
+
+    The worker's ``os.getppid()`` checks cover the same case; this also closes
+    the window while the worker is inside one build.
+    """
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        # PR_SET_PDEATHSIG: send this signal when the parent thread dies.
+        if libc.prctl(1, signal.SIGTERM) != 0:
+            return
+    except (AttributeError, OSError):
+        return
+    if os.getppid() != parent_pid:
+        # The parent died between the fork and the prctl call.
+        os._exit(1)
+
+
 def _prefetch_worker(
     make: Any,
     batches: Any,
     errors: Any,
     stop: Any,
+    parent_pid: int,
 ) -> None:
     """Build batches in a child process, one ahead of the training loop.
 
@@ -353,11 +375,19 @@ def _prefetch_worker(
     items are the raw examples; the parent collates them, which is a few
     milliseconds of tensor work rather than pickling whole batches through
     the queue.
+
+    The child must not outlive its parent: ``kill`` (SIGTERM) kills the parent
+    without running its cleanup, so the checks below stop the builder even
+    when ``close`` never runs.
     """
+    # The parent's SIGTERM handler would raise here instead of letting the
+    # kernel's parent-death signal end this process.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    _die_with_parent(parent_pid)
     try:
-        while not stop.is_set():
+        while not stop.is_set() and os.getppid() == parent_pid:
             item = make()
-            while not stop.is_set():
+            while not stop.is_set() and os.getppid() == parent_pid:
                 try:
                     batches.put(item, timeout=0.1)
                     break
@@ -365,7 +395,7 @@ def _prefetch_worker(
                     continue
     except BaseException as error:  # handed to the training process
         errors.put(f"{type(error).__name__}: {error}\n{traceback.format_exc()}")
-        while not stop.is_set():
+        while not stop.is_set() and os.getppid() == parent_pid:
             try:
                 batches.put(PREFETCH_ERROR, timeout=0.1)
                 break
@@ -391,7 +421,13 @@ class ProcessPrefetcher:
         self._error: str | None = None
         self._process = context.Process(
             target=_prefetch_worker,
-            args=(make, self._batches, self._errors, self._stop),
+            args=(
+                make,
+                self._batches,
+                self._errors,
+                self._stop,
+                os.getpid(),
+            ),
             daemon=True,
         )
         self._process.start()
@@ -1144,7 +1180,15 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _terminate(signum: int, _frame: Any) -> None:
+    """Turn SIGTERM into an exception, so the run closes its builder."""
+    raise SystemExit(128 + signum)
+
+
 def main(argv: list[str] | None = None) -> int:
+    # Without this, SIGTERM kills the process before ``run`` can close the
+    # forked prefetcher, and the child is left holding the build's memory.
+    signal.signal(signal.SIGTERM, _terminate)
     args = parse_args(argv)
     config = apply_overrides(load_run_config(args.config), args)
     return run(config, args)
