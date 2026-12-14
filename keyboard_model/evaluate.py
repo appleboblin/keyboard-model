@@ -38,7 +38,14 @@ from typing import Any, Sequence
 import numpy as np
 import torch
 
-from .data import IGNORE_INDEX, TokenizerInfo, TrainingExample, blend_taps, build_examples, load_tokenizer
+from .data import (
+    IGNORE_INDEX,
+    TokenizerInfo,
+    TrainingExample,
+    blend_taps,
+    load_or_build_examples,
+    load_tokenizer,
+)
 from .manifest import sha256_file
 from .model import KeyboardModel
 from .predict import load_model
@@ -458,7 +465,7 @@ def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> 
     # out every val_every-th document by position, so score them on that split
     # rather than the new one, which would hold out documents they trained on.
     split_rule = manifest["data"].get("split_rule", "doc-index")
-    examples = build_examples(
+    examples = load_or_build_examples(
         Path(resolved["data_path"]),
         tokenizer,
         layout,

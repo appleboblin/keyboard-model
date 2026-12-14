@@ -494,3 +494,53 @@ def test_minutes_count_across_resumes(trained, tmp_path, monkeypatch):
         == 0
     )
     assert (run_dir / "manifest.json").read_text(encoding="utf-8") == before
+
+
+def test_training_from_the_cache_takes_the_same_steps(trained, tmp_path):
+    """A cached array set must give the batches a fresh build gives."""
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=3,
+        eval_every=0,
+        checkpoint_every=1,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+
+    fresh = tmp_path / "fresh"
+    assert (
+        training.run(
+            config,
+            SimpleNamespace(run=fresh, dry_run=False, no_examples_cache=True),
+        )
+        == 0
+    )
+    cached = tmp_path / "cached"
+    assert training.run(config, SimpleNamespace(run=cached, dry_run=False)) == 0
+
+    def losses(run_dir):
+        return [
+            entry["train_loss"]
+            for entry in read_manifest(run_dir / "manifest.json")["training"][
+                "history"
+            ]
+            if "train_loss" in entry
+        ]
+
+    fresh_losses = losses(fresh)
+    assert len(fresh_losses) == 3
+    assert losses(cached) == fresh_losses
+    manifest = read_manifest(cached / "manifest.json")
+    assert manifest["data"]["examples_cache"]["hit"] is True
+
+    fresh_payload = torch.load(
+        fresh / "final.pt", map_location="cpu", weights_only=False
+    )
+    cached_payload = torch.load(
+        cached / "final.pt", map_location="cpu", weights_only=False
+    )
+    for name, tensor in fresh_payload["model"].items():
+        assert torch.equal(tensor, cached_payload["model"][name]), name

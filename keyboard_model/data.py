@@ -25,9 +25,12 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import hashlib
 import json
 import math
+import os
 import random
+import shutil
 import sys
 import time
 from array import array
@@ -56,11 +59,32 @@ SPLIT_RULE = "text-hash"
 # kept so a run trained before the change can be scored on its own split.
 SPLIT_RULES = (SPLIT_RULE, "doc-index")
 # A cache built for another example format would hold contexts and teacher
-# rows that no longer line up with the ones training builds.
+# rows that no longer line up with the ones training builds.  Bump this when
+# ``build_examples`` changes the arrays it stores or what they mean.
 EXAMPLES_FORMAT = "stream-v1"
 # The typed pools are far too large to keep a cumulative offset per word on a
 # full build.  A block index gives the same lookup with one entry per block.
 TYPED_BLOCK = 512
+# Built examples live next to the data build, so every run on that build and
+# the same settings reuses them.  A cache written by another layout of this
+# file is refused rather than half-read.
+EXAMPLES_CACHE_DIR = "examples"
+EXAMPLES_CACHE_FILE = "cache.json"
+EXAMPLES_CACHE_SCHEMA = 1
+EXAMPLES_ARRAYS = (
+    "tokens",
+    "doc_offsets",
+    "word_starts",
+    "target_lengths",
+    "typed_counts",
+    "is_val",
+    "val_next_pool",
+    "val_typed_pool",
+    "exception_words",
+    "exception_offsets",
+    "exception_targets",
+    "typed_block_ends",
+)
 
 
 @dataclass(frozen=True)
@@ -726,6 +750,251 @@ def build_examples(
         max_taps=max_taps,
         stats=stats,
     )
+
+
+def examples_cache_key(
+    data_dir: str | Path,
+    tokenizer: TokenizerInfo,
+    *,
+    seed: int,
+    max_taps: int,
+    max_target_tokens: int,
+    val_fraction: float,
+    split_rule: str = SPLIT_RULE,
+) -> str:
+    """The key a built array set is cached under.
+
+    Everything in here changes the arrays themselves: the documents, the
+    tokenizer's pieces, the split, and the limits the build applies.  Settings
+    that only matter when an example is read stay out: ``max_context_tokens``
+    slices the stored stream at read time, and the layout and tap config seed
+    the simulated taps rather than the stored text.  The seed only feeds the
+    taps, not the stored text, but #28's design keeps it in the key.
+    """
+    settings = {
+        "schema": EXAMPLES_CACHE_SCHEMA,
+        "examples_format": EXAMPLES_FORMAT,
+        "data_manifest_sha256": sha256_file(Path(data_dir) / "manifest.json"),
+        "tokenizer_sha256": tokenizer.model_sha256,
+        "split_rule": split_rule,
+        "seed": int(seed),
+        "max_taps": int(max_taps),
+        "max_target_tokens": int(max_target_tokens),
+        "val_fraction": float(val_fraction),
+        # The typed block index stores this many words per entry.
+        "typed_block": TYPED_BLOCK,
+    }
+    payload = json.dumps(settings, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def load_examples_cache(
+    directory: str | Path,
+    *,
+    key: str,
+    layout: Layout,
+    tap_config: TapConfig,
+    seed: int,
+    max_context_tokens: int,
+    max_taps: int,
+) -> Examples | None:
+    """Load a cache, or return None if it is missing or does not match.
+
+    The arrays are memory-mapped: the training process only reads the pages
+    its batches touch, and a forked batch builder shares them copy-on-write.
+    """
+    directory = Path(directory)
+    try:
+        meta = json.loads(
+            (directory / EXAMPLES_CACHE_FILE).read_text(encoding="utf-8")
+        )
+        if not isinstance(meta, dict):
+            return None
+        if meta.get("key") != key or meta.get("examples_format") != EXAMPLES_FORMAT:
+            return None
+        if int(meta.get("schema", 0)) != EXAMPLES_CACHE_SCHEMA:
+            return None
+        recorded = meta.get("arrays")
+        stats = meta.get("stats")
+        if not isinstance(recorded, dict) or not isinstance(stats, dict):
+            return None
+        arrays: dict[str, Any] = {}
+        for name in EXAMPLES_ARRAYS:
+            value = np.load(
+                directory / f"{name}.npy", mmap_mode="r", allow_pickle=False
+            )
+            expected = recorded.get(name) or {}
+            if (
+                str(value.dtype) != expected.get("dtype")
+                or list(value.shape) != expected.get("shape")
+            ):
+                return None
+            arrays[name] = value
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    # ``max_context_tokens`` is not part of the key, so the cached stats may
+    # name the length another run used.  The arrays are the same either way.
+    stats = dict(stats)
+    stats["max_context_tokens"] = int(max_context_tokens)
+    return Examples(
+        tokens=arrays["tokens"],
+        doc_offsets=arrays["doc_offsets"],
+        word_starts=arrays["word_starts"],
+        target_lengths=arrays["target_lengths"],
+        typed_counts=arrays["typed_counts"],
+        is_val=arrays["is_val"],
+        val_next_pool=arrays["val_next_pool"],
+        val_typed_pool=arrays["val_typed_pool"],
+        exception_words=arrays["exception_words"],
+        exception_offsets=arrays["exception_offsets"],
+        exception_targets=arrays["exception_targets"],
+        typed_block_ends=arrays["typed_block_ends"],
+        layout=layout,
+        tap_config=tap_config,
+        seed=int(seed),
+        max_context_tokens=int(max_context_tokens),
+        max_taps=int(max_taps),
+        stats=stats,
+    )
+
+
+def save_examples_cache(
+    examples: Examples,
+    directory: str | Path,
+    key: str,
+    *,
+    log: Any = print,
+) -> bool:
+    """Write the arrays and their metadata atomically.
+
+    A temporary directory renamed into place means a run killed mid-write
+    leaves only ``.tmp-...`` behind, which no loader looks at.  Returns False,
+    with a warning, when there is no room or the directory cannot be written:
+    a cache is an optimisation, so training carries on without it.
+    """
+    directory = Path(directory)
+    try:
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(directory.parent).free
+    except OSError as error:
+        log(f"not caching examples at {directory}: {error}")
+        return False
+    needed = sum(int(getattr(examples, name).nbytes) for name in EXAMPLES_ARRAYS)
+    if free < needed + (1 << 20):
+        log(
+            f"not caching examples at {directory}: needs {needed / 1e9:.1f} GB, "
+            f"{free / 1e9:.1f} GB free"
+        )
+        return False
+
+    temporary = directory.parent / f".tmp-{key}-{os.getpid()}"
+    shutil.rmtree(temporary, ignore_errors=True)
+    arrays = {}
+    started = time.monotonic()
+    try:
+        temporary.mkdir(parents=True)
+        for name in EXAMPLES_ARRAYS:
+            value = getattr(examples, name)
+            np.save(temporary / f"{name}.npy", value, allow_pickle=False)
+            arrays[name] = {
+                "dtype": str(value.dtype),
+                "shape": list(value.shape),
+            }
+        meta = {
+            "schema": EXAMPLES_CACHE_SCHEMA,
+            "key": key,
+            "examples_format": EXAMPLES_FORMAT,
+            "arrays": arrays,
+            "stats": examples.stats,
+        }
+        (temporary / EXAMPLES_CACHE_FILE).write_text(
+            json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        try:
+            os.replace(temporary, directory)
+        except OSError:
+            # Another run may have completed the same cache first, or an old
+            # broken one is in the way; either way, replace what is there.
+            shutil.rmtree(directory, ignore_errors=True)
+            os.replace(temporary, directory)
+    except OSError as error:
+        shutil.rmtree(temporary, ignore_errors=True)
+        log(f"not caching examples at {directory}: {error}")
+        return False
+    log(f"saved examples to {directory} in {time.monotonic() - started:.2f}s")
+    return True
+
+
+def load_or_build_examples(
+    data_dir: str | Path,
+    tokenizer: TokenizerInfo,
+    layout: Layout,
+    tap_config: TapConfig,
+    *,
+    seed: int,
+    max_context_tokens: int = 32,
+    max_taps: int = 24,
+    max_target_tokens: int = 12,
+    val_fraction: float = 0.05,
+    split_rule: str = SPLIT_RULE,
+    cache: bool = True,
+    log: Any = print,
+) -> Examples:
+    """Build the examples, or load them from the build's cache.
+
+    ``cache=False`` builds every time, as training did before the cache
+    existed; a cache miss builds as before and then saves the result.
+    """
+    data_dir = Path(data_dir)
+    key = examples_cache_key(
+        data_dir,
+        tokenizer,
+        seed=seed,
+        max_taps=max_taps,
+        max_target_tokens=max_target_tokens,
+        val_fraction=val_fraction,
+        split_rule=split_rule,
+    )
+    directory = data_dir / EXAMPLES_CACHE_DIR / key
+    if cache:
+        started = time.monotonic()
+        loaded = load_examples_cache(
+            directory,
+            key=key,
+            layout=layout,
+            tap_config=tap_config,
+            seed=seed,
+            max_context_tokens=max_context_tokens,
+            max_taps=max_taps,
+        )
+        if loaded is not None:
+            took = time.monotonic() - started
+            loaded.stats["examples_cache"] = {
+                "hit": True,
+                "path": str(directory),
+                "load_seconds": round(took, 3),
+            }
+            log(f"loaded examples from {directory} in {took:.3f}s")
+            return loaded
+    examples = build_examples(
+        data_dir,
+        tokenizer,
+        layout,
+        tap_config,
+        seed=seed,
+        max_context_tokens=max_context_tokens,
+        max_taps=max_taps,
+        max_target_tokens=max_target_tokens,
+        val_fraction=val_fraction,
+        split_rule=split_rule,
+        log=log,
+    )
+    if cache and save_examples_cache(examples, directory, key, log=log):
+        examples.stats["examples_cache"] = {
+            "hit": False,
+            "path": str(directory),
+        }
+    return examples
 
 
 class _AffineCycle:
