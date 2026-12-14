@@ -349,7 +349,10 @@ def _prefetch_worker(
 
     The child is forked before the GPU is initialized, so it inherits the
     examples arrays copy-on-write and never touches CUDA.  Running the Python
-    tap simulation here keeps its GIL out of the parent's GPU launches.
+    tap simulation here keeps its GIL out of the parent's GPU launches.  The
+    items are the raw examples; the parent collates them, which is a few
+    milliseconds of tensor work rather than pickling whole batches through
+    the queue.
     """
     try:
         while not stop.is_set():
@@ -427,7 +430,11 @@ def make_prefetcher(make: Any, depth: int = 2) -> Any:
 def collate(
     examples: Sequence[TrainingExample], pad_id: int
 ) -> dict[str, torch.Tensor]:
-    """Pad a list of examples into tensors for one step."""
+    """Pad a list of examples into tensors for one step.
+
+    Build the arrays with numpy and wrap them once; creating a tensor per
+    example and per tap was several milliseconds of the step.
+    """
     batch = len(examples)
     length = max(len(example) for example in examples)
     taps = max((len(example.tap_positions) for example in examples), default=0)
@@ -437,32 +444,33 @@ def collate(
         if example.tap_ids:
             blend = max(blend, len(example.tap_ids[0]))
 
-    input_ids = torch.full((batch, length), pad_id, dtype=torch.long)
-    labels = torch.full((batch, length), IGNORE_INDEX, dtype=torch.long)
-    tap_positions = torch.zeros((batch, taps), dtype=torch.long)
-    tap_mask = torch.zeros((batch, taps), dtype=torch.bool)
-    tap_ids = torch.zeros((batch, taps, blend), dtype=torch.long)
-    tap_weights = torch.zeros((batch, taps, blend), dtype=torch.float32)
-    lengths = torch.zeros(batch, dtype=torch.long)
+    input_ids = np.full((batch, length), pad_id, dtype=np.int64)
+    labels = np.full((batch, length), IGNORE_INDEX, dtype=np.int64)
+    tap_positions = np.zeros((batch, taps), dtype=np.int64)
+    tap_mask = np.zeros((batch, taps), dtype=bool)
+    tap_ids = np.zeros((batch, taps, blend), dtype=np.int64)
+    tap_weights = np.zeros((batch, taps, blend), dtype=np.float32)
+    lengths = np.zeros(batch, dtype=np.int64)
 
     for row, example in enumerate(examples):
         length_here = len(example)
-        input_ids[row, :length_here] = torch.tensor(example.input_ids)
-        labels[row, :length_here] = torch.tensor(example.labels)
+        input_ids[row, :length_here] = example.input_ids
+        labels[row, :length_here] = example.labels
         lengths[row] = length_here
-        for column, position in enumerate(example.tap_positions):
-            tap_positions[row, column] = position
-            tap_mask[row, column] = True
-            tap_ids[row, column] = torch.tensor(example.tap_ids[column])
-            tap_weights[row, column] = torch.tensor(example.tap_weights[column])
+        count = len(example.tap_positions)
+        if count:
+            tap_positions[row, :count] = example.tap_positions
+            tap_mask[row, :count] = True
+            tap_ids[row, :count] = example.tap_ids
+            tap_weights[row, :count] = example.tap_weights
     return {
-        "input_ids": input_ids,
-        "labels": labels,
-        "tap_positions": tap_positions,
-        "tap_mask": tap_mask,
-        "tap_ids": tap_ids,
-        "tap_weights": tap_weights,
-        "lengths": lengths,
+        "input_ids": torch.from_numpy(input_ids),
+        "labels": torch.from_numpy(labels),
+        "tap_positions": torch.from_numpy(tap_positions),
+        "tap_mask": torch.from_numpy(tap_mask),
+        "tap_ids": torch.from_numpy(tap_ids),
+        "tap_weights": torch.from_numpy(tap_weights),
+        "lengths": torch.from_numpy(lengths),
     }
 
 
@@ -682,7 +690,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     # Only the prefetch process draws from these, so batches stay reproducible.
     teacher_rng = np.random.default_rng(config.seed + 1)
 
-    def make_batch() -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
+    def make_examples() -> tuple[list[TrainingExample], dict[str, Any] | None]:
         specs = sampler.batch(config.batch_size)
         items = [
             examples.example(tokenizer, word, prefix, epoch=epoch)
@@ -706,16 +714,30 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                         slots.append(len(probs) * teacher.top + slot)
                 probs.append(word_probs)
             if rows:
-                extra = collate(rows, tokenizer.pad_id)
-                extra["slots"] = torch.tensor(slots, dtype=torch.long)
-                extra["probs"] = torch.tensor(np.stack(probs), dtype=torch.float32)
-        return collate(items, tokenizer.pad_id), extra
+                extra = {
+                    "rows": rows,
+                    "slots": slots,
+                    "probs": np.stack(probs),
+                }
+        return items, extra
+
+    def collate_examples(
+        raw: tuple[list[TrainingExample], dict[str, Any] | None],
+    ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
+        items, extra = raw
+        cpu_batch = collate(items, tokenizer.pad_id)
+        cpu_extra = None
+        if extra is not None:
+            cpu_extra = collate(extra["rows"], tokenizer.pad_id)
+            cpu_extra["slots"] = torch.tensor(extra["slots"], dtype=torch.long)
+            cpu_extra["probs"] = torch.tensor(extra["probs"], dtype=torch.float32)
+        return cpu_batch, cpu_extra
 
     # Start the builder before the GPU is initialized: a forked child inherits
     # the examples arrays copy-on-write and its Python work stays out of the
     # parent's GIL, so the batch build overlaps the GPU step instead of
     # serialising with it.
-    prefetcher = make_prefetcher(make_batch)
+    prefetcher = make_prefetcher(make_examples)
     try:
         device = choose_device(config.device)
         if device.type == "cuda":
@@ -886,7 +908,8 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             for group in optimizer.param_groups:
                 group["lr"] = rate
 
-            cpu_batch, cpu_extra = prefetcher.next()
+            raw = prefetcher.next()
+            cpu_batch, cpu_extra = collate_examples(raw)
             batch = to_device(cpu_batch, device)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(**autocast_kwargs):
