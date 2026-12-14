@@ -12,7 +12,16 @@ import pytest
 import torch
 
 from keyboard_model import evaluate
-from keyboard_model.evaluate import WordSearch, _rates, evaluate_checkpoint, llama_speed, load_run, make_prompt
+from keyboard_model.data import build_examples
+from keyboard_model.evaluate import (
+    WordSearch,
+    _rates,
+    evaluate_checkpoint,
+    llama_speed,
+    load_run,
+    make_prompt,
+    unseen_pools,
+)
 from test_train import trained  # noqa: F401  (the tiny trained run, a fixture)
 
 
@@ -158,6 +167,131 @@ def test_no_held_out_words_is_an_error_not_a_zero_score(loaded):
         evaluate_checkpoint(
             loaded.model, loaded.tokenizer, empty, loaded.layout, loaded.tap_config, torch.device("cpu"),
         )
+
+
+# A repeated source writes every document once per repeat, and the held-out
+# split takes every other document, so one copy of the first document is held
+# out and the other is trained on.  The held-out words of OTHER were never
+# trained on with those contexts, so the filter must keep them.
+REPEATED = "mab bleb crad dap fen gop"
+OTHER = "quz vix wam yat zed"
+# The long last word makes the training side's longest target longer than the
+# held-out side's, which once hid the repeated copy from the filter.
+THIRD = "jik lom nif pug ras abcdefg"
+
+
+def _tiny_data_dir(path: Path, texts: list[str]) -> Path:
+    data_dir = path / "tiny"
+    shards = data_dir / "shards"
+    shards.mkdir(parents=True)
+    (shards / "tiny-00000.jsonl").write_text(
+        "".join(json.dumps({"text": text}) + "\n" for text in texts),
+        encoding="utf-8",
+    )
+    (data_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "name": "tiny-unseen",
+                "scale": 1.0,
+                "total": {"estimated_tokens": 30},
+                "sources": [
+                    {"name": "tiny", "shards": [{"path": "shards/tiny-00000.jsonl"}]}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return data_dir
+
+
+@pytest.fixture(scope="module")
+def repeated(loaded, tmp_path_factory):
+    data_dir = _tiny_data_dir(
+        tmp_path_factory.mktemp("unseen"), [REPEATED, REPEATED, OTHER, THIRD]
+    )
+    return build_examples(
+        data_dir,
+        loaded.tokenizer,
+        loaded.layout,
+        loaded.tap_config,
+        seed=7,
+        max_context_tokens=8,
+        max_taps=12,
+        max_target_tokens=8,
+        val_fraction=0.5,
+        log=lambda *args, **kwargs: None,
+    )
+
+
+def _pair(examples, word: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    return (
+        tuple(int(value) for value in examples.context(word)),
+        tuple(int(value) for value in examples.target(word)),
+    )
+
+
+def _repeat_split(examples) -> tuple[set[int], set[int]]:
+    """Held-out words a training word matches, and the held-out words that don't."""
+    trained = {_pair(examples, int(word)) for word in np.flatnonzero(~examples.is_val)}
+    held_out = [int(word) for word in examples.val_next_pool]
+    dropped = {word for word in held_out if _pair(examples, word) in trained}
+    return dropped, set(held_out) - dropped
+
+
+def test_unseen_pools_drop_the_held_out_copy_of_a_repeated_document(repeated):
+    examples = repeated
+    dropped_words, kept_words = _repeat_split(examples)
+    assert dropped_words, "the build has no held-out copy of the repeated document"
+    lengths = np.diff(examples.target_offsets)
+    assert lengths[~examples.is_val].max() > lengths[examples.is_val].max()
+
+    next_pool, typed_pool, dropped = unseen_pools(examples)
+
+    assert set(next_pool.tolist()) == kept_words
+    assert dropped["next_word"] == len(dropped_words)
+    typed_words = examples.val_typed_pool[:, 0]
+    assert set(typed_pool[:, 0].tolist()) == set(typed_words.tolist()) - dropped_words
+    assert dropped["typed"] == int(np.isin(typed_words, list(dropped_words)).sum())
+
+
+def test_unseen_only_scores_only_words_never_trained_with_that_context(repeated, loaded):
+    examples = repeated
+    dropped_words, kept_words = _repeat_split(examples)
+    tokenizer = loaded.tokenizer
+    kept_targets = {tokenizer.decode(examples.target(word).tolist()).strip() for word in kept_words}
+    dropped_targets = {tokenizer.decode(examples.target(word).tolist()).strip() for word in dropped_words}
+    assert dropped_targets == set(REPEATED.split())
+
+    report = evaluate_checkpoint(
+        loaded.model, tokenizer, examples, loaded.layout, loaded.tap_config,
+        torch.device("cpu"), words=1000, batch=4, show=1000, unseen_only=True,
+    )
+
+    assert report["unseen_only"] is True
+    assert report["dropped"]["next_word"] == len(dropped_words)
+    assert report["dropped"]["typed"] > 0
+    assert report["words"] == len(kept_words)
+    scored = {item["target"] for item in report["examples"]["next_word"]}
+    assert scored == kept_targets
+    assert not scored & dropped_targets
+
+
+def test_without_the_flag_the_repeated_copy_is_scored(repeated, loaded):
+    examples = repeated
+    dropped_words, _ = _repeat_split(examples)
+    dropped_targets = {
+        loaded.tokenizer.decode(examples.target(word).tolist()).strip() for word in dropped_words
+    }
+
+    report = evaluate_checkpoint(
+        loaded.model, loaded.tokenizer, examples, loaded.layout, loaded.tap_config,
+        torch.device("cpu"), words=1000, batch=4, show=1000,
+    )
+
+    assert report["unseen_only"] is False
+    assert report["dropped"] == {"next_word": 0, "typed": 0}
+    scored = {item["target"] for item in report["examples"]["next_word"]}
+    assert dropped_targets <= scored
 
 
 def test_a_changed_tap_config_stops_the_evaluation(trained, tmp_path):  # noqa: F811

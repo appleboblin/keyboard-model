@@ -11,6 +11,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import gc
 import multiprocessing
 import os
 import sys
@@ -54,9 +55,16 @@ def _clean_one(text: str, source: Source) -> tuple[str | None, bytes | None]:
 def _iter_filtered(
     source: Source, cache_dir: Path
 ) -> Iterator[RawDocument]:
-    for raw in iter_source(source, cache_dir):
-        if document_allowed(source, raw):
-            yield raw
+    # Keep the source's stream and close it as soon as the token target is
+    # reached.  Streaming datasets hold parquet readers open until the
+    # iterator is closed, not when it is merely dropped.
+    documents = iter_source(source, cache_dir)
+    try:
+        for raw in documents:
+            if document_allowed(source, raw):
+                yield raw
+    finally:
+        documents.close()
 
 
 def _iter_cleaned(
@@ -166,6 +174,10 @@ def build(
                 unique_tokens += tokens
         finally:
             cleaner.close()
+            # Release the closed stream while the interpreter is still here:
+            # datasets and pyarrow keep cycles around their parquet readers
+            # that otherwise only get collected during shutdown.
+            gc.collect()
 
         shards = writer.close()
         target_met = target_met or unique_tokens >= target_unique
@@ -307,4 +319,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    status = main()
+    # A finished streamed dataset can still leave a pyarrow scan thread
+    # behind; letting the interpreter tear it down made the command hang
+    # after the manifest was written (issue #15).  Every shard, the manifest
+    # and the log lines are closed or flushed by now, so exit directly.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(status)

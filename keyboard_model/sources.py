@@ -58,11 +58,17 @@ def _iter_hf(source: Source) -> Iterator[RawDocument]:
         streaming=True,
         revision=source.revision,
     )
-    for row in dataset:
-        text = row.get(source.text_field)
-        if not text:
-            continue
-        yield RawDocument(str(text), row.get("url"))
+    # Hold the row iterator and close it in the generator's finally below;
+    # datasets only releases its parquet reader when the iterator is closed.
+    rows = iter(dataset)
+    try:
+        for row in rows:
+            text = row.get(source.text_field)
+            if not text:
+                continue
+            yield RawDocument(str(text), row.get("url"))
+    finally:
+        rows.close()
 
 
 def _iter_jsonl(source: Source) -> Iterator[RawDocument]:
@@ -183,11 +189,15 @@ def _iter_oasst(source: Source) -> Iterator[RawDocument]:
     )
 
     trees: dict[str, list[dict]] = {}
-    for row in dataset:
-        tree_id = row.get("message_tree_id") or row.get("message_id")
-        if not tree_id:
-            continue
-        trees.setdefault(str(tree_id), []).append(dict(row))
+    rows = iter(dataset)
+    try:
+        for row in rows:
+            tree_id = row.get("message_tree_id") or row.get("message_id")
+            if not tree_id:
+                continue
+            trees.setdefault(str(tree_id), []).append(dict(row))
+    finally:
+        rows.close()
 
     page = f"https://huggingface.co/datasets/{source.id}"
     for tree_id in sorted(trees):

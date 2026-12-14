@@ -13,7 +13,14 @@ Words come out of a small beam search that runs each candidate until the end
 token, so a suggestion is a whole word, not its first piece. Matching ignores
 case, because taps carry none.
 
+``--unseen-only`` drops a held-out example when a training word has the same
+context token ids and the same target token ids, because a repeated source can
+put one copy of a document in each half of the split (#17).  Taps are random,
+so typed examples are compared by context and target only.  The report always
+says whether the filter ran and how many examples it dropped from each pool.
+
     python -m keyboard_model.evaluate --run runs/smoke --words 1000
+    python -m keyboard_model.evaluate --run runs/smoke --words 1000 --unseen-only
 """
 
 from __future__ import annotations
@@ -196,6 +203,94 @@ def _rates(guesses: Sequence[Sequence[str]], targets: Sequence[str]) -> dict[str
     return {"top1": round(first / count, 4), "top3": round(three / count, 4), "words": len(targets)}
 
 
+# A polynomial hash over token ids, modulo 2**64; numpy wraps unsigned arrays
+# silently.  Across a 1% build's 10M training words and 500k held-out words,
+# two different (context, target) pairs collide about once in 4 million runs,
+# so the filter does not drop words it shouldn't.
+_WORD_HASH_BASE = 0x9E3779B97F4A7C15
+_WORD_HASH_CONTEXT = 0x2545F4914F6CDD1D
+_WORD_HASH_TARGET = 0xD6E8FEB86659FD93
+_WORD_HASH_CONTEXT_LENGTH = 0xA5A3564E27F8862F
+_WORD_HASH_TARGET_LENGTH = 0x4F1BBCDCBFA54001
+# Bounds the padded array a chunk needs; 10M words is about 50 chunks.
+_WORD_HASH_CHUNK = 200_000
+
+
+def _segment_hashes(flat: np.ndarray, offsets: np.ndarray, words: np.ndarray) -> np.ndarray:
+    """A polynomial hash of each word's segment of ``flat``, one per word."""
+    starts = offsets[words]
+    lengths = offsets[words + 1] - starts
+    width = int(lengths.max()) if lengths.size else 0
+    if width == 0:
+        return np.zeros(len(words), dtype=np.uint64)
+    powers = np.array(
+        [pow(_WORD_HASH_BASE, position, 1 << 64) for position in range(width)],
+        dtype=np.uint64,
+    )
+    positions = np.arange(width)
+    index = starts[:, None] + positions[None, :]
+    inside = positions[None, :] < lengths[:, None]
+    # Clamped reads only land outside the array where ``inside`` is false.
+    values = flat[np.minimum(index, flat.size - 1)].astype(np.uint64)
+    # Padding is left as zero and out of the sum, so a word's hash does not
+    # depend on the longest word in its chunk (which differs between the
+    # training and held-out sides, and would stop identical pairs matching).
+    padded = np.zeros((len(words), width), dtype=np.uint64)
+    padded[inside] = values[inside] + 1
+    return (padded * powers).sum(axis=1, dtype=np.uint64)
+
+
+def _word_hashes(examples: Any, words: np.ndarray) -> np.ndarray:
+    """A 64-bit hash of each word's context ids and target ids.
+
+    The two lengths are mixed in, so a context that is a prefix of another
+    does not match it.  Chunked, so a 1% build's 10M words take a few seconds
+    and only a chunk's worth of extra memory.
+    """
+    words = np.asarray(words, dtype=np.int64)
+    hashes = np.empty(words.size, dtype=np.uint64)
+    for start in range(0, words.size, _WORD_HASH_CHUNK):
+        chunk = words[start : start + _WORD_HASH_CHUNK]
+        context_lengths = examples.context_offsets[chunk + 1] - examples.context_offsets[chunk]
+        target_lengths = examples.target_offsets[chunk + 1] - examples.target_offsets[chunk]
+        context_hashes = _segment_hashes(examples.contexts, examples.context_offsets, chunk)
+        target_hashes = _segment_hashes(examples.targets, examples.target_offsets, chunk)
+        hashes[start : start + len(chunk)] = (
+            context_hashes * _WORD_HASH_CONTEXT
+            ^ target_hashes * _WORD_HASH_TARGET
+            ^ context_lengths.astype(np.uint64) * _WORD_HASH_CONTEXT_LENGTH
+            ^ target_lengths.astype(np.uint64) * _WORD_HASH_TARGET_LENGTH
+        )
+    return hashes
+
+
+def unseen_pools(examples: Any) -> tuple[np.ndarray, np.ndarray, dict[str, int]]:
+    """The held-out pools with words trained on under the same context removed.
+
+    A held-out word is trained on when a training word has the same context
+    ids and the same target ids.  Typed examples are compared the same way:
+    their taps are simulated fresh at scoring time, so they never match.
+    Returns the two filtered pools and how many examples each pool lost.
+    """
+    trained = np.flatnonzero(~examples.is_val)
+    seen = np.sort(_word_hashes(examples, trained))
+    held_out = np.flatnonzero(examples.is_val)
+    kept = held_out[~np.isin(_word_hashes(examples, held_out), seen)]
+
+    next_pool = np.asarray(examples.val_next_pool)
+    next_keep = np.isin(next_pool, kept)
+    typed_pool = np.asarray(examples.val_typed_pool)
+    if typed_pool.size:
+        typed_keep = np.isin(typed_pool[:, 0], kept)
+    else:
+        typed_keep = np.zeros(0, dtype=bool)
+    dropped = {
+        "next_word": int(next_keep.size - next_keep.sum()),
+        "typed": int(typed_keep.size - typed_keep.sum()),
+    }
+    return next_pool[next_keep], typed_pool[typed_keep], dropped
+
+
 def evaluate_checkpoint(
     model: KeyboardModel,
     tokenizer: TokenizerInfo,
@@ -209,13 +304,18 @@ def evaluate_checkpoint(
     show: int = 5,
     max_word_tokens: int = 12,
     bfloat16: bool | None = None,
+    unseen_only: bool = False,
 ) -> dict[str, Any]:
     """Score next word, typo fix per level and half-word completion."""
-    if len(examples.val_next_pool) == 0:
+    next_pool = np.asarray(examples.val_next_pool)
+    dropped = {"next_word": 0, "typed": 0}
+    if unseen_only:
+        next_pool, _typed_pool, dropped = unseen_pools(examples)
+    if next_pool.size == 0:
         raise ValueError("the run has no held-out words to score (val_fraction is 0?)")
     search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
     rng = random.Random(seed)
-    pool = [int(w) for w in examples.val_next_pool]
+    pool = [int(w) for w in next_pool]
     rng.shuffle(pool)
     chosen: list[tuple[int, str]] = []
     for word in pool:
@@ -240,7 +340,12 @@ def evaluate_checkpoint(
         return blend_taps(taps, layout, tap_config.blend_k, tap_config.blend_temperature)
 
     letter_ids = np.asarray(tokenizer.letter_token_ids, dtype=np.int64)
-    report: dict[str, Any] = {"words": len(chosen), "seed": seed}
+    report: dict[str, Any] = {
+        "words": len(chosen),
+        "seed": seed,
+        "unseen_only": unseen_only,
+        "dropped": dropped,
+    }
     examples_out: dict[str, list[dict[str, Any]]] = {}
 
     prompts = [make_prompt(tokenizer, examples.context(word)) for word, _ in chosen]
@@ -289,6 +394,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--gguf", type=Path, default=None, help="time this GGUF with llama-bench (default: the run's own)")
+    parser.add_argument(
+        "--unseen-only",
+        action="store_true",
+        help="drop held-out words whose context and target ids also appeared in training",
+    )
     return parser.parse_args(argv)
 
 
@@ -385,6 +495,7 @@ def main(argv: list[str] | None = None) -> int:
         loaded.model, loaded.tokenizer, loaded.examples, loaded.layout, loaded.tap_config,
         torch.device(args.device), args.words, args.seed,
         max_word_tokens=loaded.max_word_tokens, bfloat16=loaded.bfloat16,
+        unseen_only=args.unseen_only,
     )
     report["checkpoint"] = str(loaded.checkpoint)
     gguf = args.gguf or next(iter(sorted((args.run / "gguf").glob("model-q*.gguf"))), None)
