@@ -42,7 +42,7 @@ from .data import (
     build_examples,
     load_tokenizer,
 )
-from .manifest import sha256_file, write_manifest
+from .manifest import read_manifest, sha256_file, write_manifest
 from .model import KeyboardModel, ModelConfig
 from .teacher import cache_record, candidate_rows, load_teacher_cache, teacher_loss
 from .taps import load_layout, load_tap_config
@@ -78,6 +78,8 @@ class RunConfig:
     eval_batches: int
     eval_batch_size: int
     checkpoint_every: int
+    checkpoint_minutes: float
+    checkpoint_keep: int
     device: str
     dtype: str
     raw: dict[str, Any]
@@ -151,6 +153,8 @@ def load_run_config(path: str | Path) -> RunConfig:
         eval_batches=int(train.get("eval_batches", 8)),
         eval_batch_size=int(train.get("eval_batch_size", 32)),
         checkpoint_every=int(train.get("checkpoint_every", 1000)),
+        checkpoint_minutes=float(train.get("checkpoint_minutes", 30.0)),
+        checkpoint_keep=int(train.get("checkpoint_keep", 3)),
         device=str(train.get("device", "auto")),
         dtype=str(train.get("dtype", "bfloat16")),
         raw=raw,
@@ -166,6 +170,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--run", type=Path, default=None)
+    parser.add_argument(
+        "--log",
+        type=Path,
+        default=None,
+        help="append the run's console output to this file",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="carry on from the run directory's latest checkpoint",
+    )
     parser.add_argument("--data", type=Path, default=None)
     parser.add_argument("--tokenizer", type=Path, default=None)
     parser.add_argument("--tap-config", type=Path, default=None)
@@ -604,6 +619,149 @@ def evaluate(
     return result
 
 
+CHECKPOINT_SCHEMA = 2
+
+
+def resume_key(config: RunConfig) -> dict[str, Any]:
+    """The settings a resumed run must share with the checkpoint it starts from.
+
+    A run's data, taps, model shape, schedule and seed all decide the batches
+    and the learning rate; changing any of them would make the next step
+    different from the one an uninterrupted run would have taken.
+    """
+    teacher = config.teacher_path is not None
+    return {
+        "seed": config.seed,
+        "model": asdict(config.model),
+        "data_path": str(config.data_path),
+        "tokenizer_path": str(config.tokenizer_path),
+        "tap_config_path": str(config.tap_config_path),
+        "tap_config_sha256": sha256_file(config.tap_config_path),
+        "layout_path": str(config.layout_path),
+        "layout_sha256": sha256_file(config.layout_path),
+        "typed_share": config.typed_share,
+        "context_tokens": config.context_tokens,
+        "max_taps": config.max_taps,
+        "max_target_tokens": config.max_target_tokens,
+        "val_fraction": config.val_fraction,
+        "batch_size": config.batch_size,
+        "learning_rate": config.learning_rate,
+        "min_learning_rate": config.min_learning_rate,
+        "weight_decay": config.weight_decay,
+        "warmup_steps": config.warmup_steps,
+        "grad_clip": config.grad_clip,
+        "minutes": config.minutes,
+        "max_steps": config.max_steps,
+        "dtype": config.dtype,
+        "teacher_path": str(config.teacher_path) if teacher else None,
+        "teacher_weight": config.teacher_weight if teacher else None,
+        "teacher_share": config.teacher_share if teacher else None,
+    }
+
+
+def _existing_checkpoints(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The checkpoint list without duplicates or files that were pruned."""
+    seen: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for entry in entries:
+        path = str(entry.get("path", ""))
+        if not path or path in seen or not Path(path).is_file():
+            continue
+        seen.add(path)
+        result.append(entry)
+    return result
+
+
+def latest_checkpoint(run_dir: Path) -> Path | None:
+    """The checkpoint with the most steps, preferring a later named one."""
+    candidates: list[tuple[int, int, Path]] = []
+    for path in run_dir.glob("step-*.pt"):
+        try:
+            step = int(path.stem.split("-")[1])
+        except (IndexError, ValueError):
+            continue
+        candidates.append((step, 0, path))
+    for rank, name in ((1, "best.pt"), (2, "final.pt")):
+        path = run_dir / name
+        if not path.is_file():
+            continue
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            step = int(payload["step"])
+        except (OSError, KeyError, ValueError, RuntimeError):
+            continue
+        candidates.append((step, rank, path))
+    return max(candidates)[2] if candidates else None
+
+
+def check_can_resume(
+    payload: dict[str, Any], config: RunConfig, tokenizer: TokenizerInfo
+) -> None:
+    """Refuse a checkpoint written for other data, taps, model or schedule."""
+    if int(payload.get("schema", 1)) < CHECKPOINT_SCHEMA:
+        raise RuntimeError(
+            "this checkpoint was written before --resume existed; it has no "
+            "sampler state or cumulative training time, so start a new run"
+        )
+    saved = payload.get("resume_key") or {}
+    current = resume_key(config)
+    if saved != current:
+        differing = sorted(
+            key
+            for key in set(current) | set(saved)
+            if saved.get(key) != current.get(key)
+        )
+        raise ValueError(
+            "the checkpoint was trained with different settings: "
+            + ", ".join(differing)
+        )
+    if payload["tokenizer"]["model_sha256"] != tokenizer.model_sha256:
+        raise ValueError("the checkpoint and the tokenizer do not match")
+    manifest_path = config.data_path / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"no data build manifest at {manifest_path}")
+    if sha256_file(manifest_path) != payload["data"]["data"]["manifest_sha256"]:
+        raise ValueError(
+            f"the data build at {config.data_path} changed since the run trained"
+        )
+
+
+def validation_score(validation: dict[str, float | None] | None) -> float | None:
+    """The one number that picks the best checkpoint: next-word loss first."""
+    if not validation:
+        return None
+    if validation.get("next") is not None:
+        return float(validation["next"])
+    if validation.get("typed") is not None:
+        return float(validation["typed"])
+    return None
+
+
+def _write_training(
+    manifest: dict[str, Any],
+    *,
+    step: int,
+    examples_seen: int,
+    input_tokens: int,
+    target_token_count: int,
+    elapsed: float,
+    history: list[dict[str, Any]],
+) -> None:
+    manifest["training"].update(
+        {
+            "steps": step,
+            "examples": examples_seen,
+            "input_tokens": input_tokens,
+            "target_tokens": target_token_count,
+            "seconds": round(elapsed, 2),
+            "tokens_per_second": round(
+                input_tokens / max(1e-9, elapsed), 1
+            ),
+            "history": history,
+        }
+    )
+
+
 def save_checkpoint(
     path: Path,
     model: KeyboardModel,
@@ -611,21 +769,31 @@ def save_checkpoint(
     step: int,
     input_tokens: int,
     target_token_count: int,
+    examples_seen: int,
     config: RunConfig,
     examples: Examples,
     tokenizer: TokenizerInfo,
     history: list[dict[str, Any]],
+    *,
+    seconds: float,
+    sampler_state: dict[str, Any],
+    teacher_state: dict[str, Any] | None,
+    validation: dict[str, float | None] | None = None,
 ) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
     payload = {
-        "schema": 1,
+        "schema": CHECKPOINT_SCHEMA,
         "model_config": asdict(model.config),
         "model": model.state_dict(),
         "optimizer": optimizer.state_dict(),
         "step": step,
         "input_tokens": input_tokens,
         "target_tokens": target_token_count,
+        "examples_seen": examples_seen,
+        "seconds": round(seconds, 3),
+        "total_seconds": config.minutes * 60.0 if config.minutes else None,
+        "resume_key": resume_key(config),
         "config": config.raw,
         "config_sha256": config.sha256,
         "data": examples.stats,
@@ -640,6 +808,9 @@ def save_checkpoint(
             "typed_end_id": tokenizer.typed_end_id,
             "letter_token_ids": list(tokenizer.letter_token_ids),
         },
+        "sampler": sampler_state,
+        "teacher_rng": teacher_state,
+        "validation": validation,
         "history": history,
     }
     torch.save(payload, temporary)
@@ -652,7 +823,11 @@ def save_checkpoint(
     }
 
 
-def run(config: RunConfig, args: argparse.Namespace) -> int:
+def run(
+    config: RunConfig,
+    args: argparse.Namespace,
+    stop: threading.Event | None = None,
+) -> int:
     if config.minutes is None and config.max_steps is None:
         raise ValueError("set training.minutes or training.max_steps")
     if config.minutes is not None and config.minutes <= 0:
@@ -667,13 +842,51 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         raise ValueError("training.batch_size must be positive")
     if config.dtype not in {"bfloat16", "float32"}:
         raise ValueError("training.dtype must be bfloat16 or float32")
+    if config.checkpoint_keep < 1:
+        raise ValueError("training.checkpoint_keep must be at least 1")
+    if config.checkpoint_minutes < 0:
+        raise ValueError("training.checkpoint_minutes must not be negative")
+    if not config.checkpoint_every and not config.checkpoint_minutes:
+        raise ValueError(
+            "set training.checkpoint_every or training.checkpoint_minutes"
+        )
 
+    stop = _STOP if stop is None else stop
+    dry_run = bool(getattr(args, "dry_run", False))
+    resume = bool(getattr(args, "resume", False)) and not dry_run
     run_dir = (args.run or (ROOT / "runs" / config.name)).resolve()
-    if run_dir.exists() and any(run_dir.iterdir()):
-        raise FileExistsError(f"{run_dir} is not empty; choose a new --run directory")
-    run_dir.mkdir(parents=True, exist_ok=True)
     final_path = run_dir / "final.pt"
     manifest_path = run_dir / "manifest.json"
+    checkpoint_path: Path | None = None
+    payload: dict[str, Any] | None = None
+    old_manifest: dict[str, Any] | None = None
+
+    if resume:
+        if not run_dir.is_dir():
+            raise FileNotFoundError(f"{run_dir} does not exist; nothing to resume")
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"{run_dir} has no manifest.json")
+        old_manifest = read_manifest(manifest_path)
+        if old_manifest.get("status") == "finished":
+            print(
+                f"{run_dir} already finished at step "
+                f"{old_manifest.get('training', {}).get('steps', '?')}; "
+                "nothing to resume"
+            )
+            return 0
+        checkpoint_path = latest_checkpoint(run_dir)
+        if checkpoint_path is None:
+            raise FileNotFoundError(f"{run_dir} has no checkpoint to resume from")
+        payload = torch.load(
+            checkpoint_path, map_location="cpu", weights_only=False
+        )
+        assert payload is not None
+    else:
+        if run_dir.exists() and any(run_dir.iterdir()):
+            raise FileExistsError(
+                f"{run_dir} is not empty; choose a new --run directory"
+            )
+        run_dir.mkdir(parents=True, exist_ok=True)
 
     tokenizer = load_tokenizer(config.tokenizer_path)
     if tokenizer.vocab_size != config.model.vocab_size:
@@ -685,6 +898,9 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         raise ValueError("tokenizer BOS id and model bos_token_id disagree")
     if tokenizer.eos_id != config.model.eos_token_id:
         raise ValueError("tokenizer EOS id and model eos_token_id disagree")
+    if resume:
+        assert payload is not None
+        check_can_resume(payload, config, tokenizer)
 
     layout = load_layout(config.layout_path)
     tap_config = load_tap_config(config.tap_config_path)
@@ -699,7 +915,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         max_target_tokens=config.max_target_tokens,
         val_fraction=config.val_fraction,
     )
-    if args.dry_run:
+    if dry_run:
         print(json.dumps(examples.stats, indent=2, sort_keys=True))
         return 0
     teacher = None
@@ -714,6 +930,18 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 config.max_taps, config.max_target_tokens, config.val_fraction,
             ),
         )
+        if resume:
+            assert old_manifest is not None
+            saved_teacher = (
+                old_manifest.get("config", {})
+                .get("resolved", {})
+                .get("teacher")
+            )
+            if (
+                not saved_teacher
+                or saved_teacher.get("cache_sha256") != teacher.sha256
+            ):
+                raise ValueError("the teacher cache changed since the run trained")
     if examples.training_word_count == 0 or examples.typed_examples == 0:
         raise RuntimeError("the build produced no training examples")
 
@@ -725,8 +953,18 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     )
     # Only the prefetch process draws from these, so batches stay reproducible.
     teacher_rng = np.random.default_rng(config.seed + 1)
+    if resume:
+        assert payload is not None
+        sampler.load_state_dict(payload["sampler"])
+        if teacher is not None:
+            teacher_state = payload.get("teacher_rng")
+            if not isinstance(teacher_state, dict):
+                raise ValueError("the checkpoint has no teacher random state")
+            teacher_rng.bit_generator.state = teacher_state
 
-    def make_examples() -> tuple[list[TrainingExample], dict[str, Any] | None]:
+    def make_examples() -> tuple[
+        list[TrainingExample], dict[str, Any] | None, dict[str, Any]
+    ]:
         specs = sampler.batch(config.batch_size)
         items = [
             examples.example(tokenizer, word, prefix, epoch=epoch)
@@ -755,12 +993,20 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                     "slots": slots,
                     "probs": np.stack(probs),
                 }
-        return items, extra
+        # The sampler lives here, in the prefetch process, so it has to send
+        # back where it got to; the parent's copy never advances.
+        state = {
+            "sampler": sampler.state_dict(),
+            "teacher_rng": (
+                teacher_rng.bit_generator.state if teacher is not None else None
+            ),
+        }
+        return items, extra, state
 
     def collate_examples(
-        raw: tuple[list[TrainingExample], dict[str, Any] | None],
+        raw: tuple[list[TrainingExample], dict[str, Any] | None, dict[str, Any]],
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor] | None]:
-        items, extra = raw
+        items, extra, _state = raw
         cpu_batch = collate(items, tokenizer.pad_id)
         cpu_extra = None
         if extra is not None:
@@ -768,6 +1014,11 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             cpu_extra["slots"] = torch.tensor(extra["slots"], dtype=torch.long)
             cpu_extra["probs"] = torch.tensor(extra["probs"], dtype=torch.float32)
         return cpu_batch, cpu_extra
+
+    sampler_state = sampler.state_dict()
+    teacher_state = (
+        teacher_rng.bit_generator.state if teacher is not None else None
+    )
 
     # Start the builder before the GPU is initialized: a forked child inherits
     # the examples arrays copy-on-write and its Python work stays out of the
@@ -789,13 +1040,17 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         )
 
         model = KeyboardModel(config.model).to(device)
-        model.train()
         optimizer = torch.optim.AdamW(
             model.parameters(),
             lr=config.learning_rate,
             betas=(0.9, 0.95),
             weight_decay=config.weight_decay,
         )
+        if resume:
+            assert payload is not None
+            model.load_state_dict(payload["model"])
+            optimizer.load_state_dict(payload["optimizer"])
+        model.train()
     except BaseException:
         prefetcher.close(check=False)
         raise
@@ -807,113 +1062,224 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
 
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     total_seconds = config.minutes * 60.0 if config.minutes else None
-    manifest: dict[str, Any] = {
-        "schema": 1,
-        "name": config.name,
-        "status": "running",
-        "started_at": started_at,
-        "run_dir": str(run_dir),
-        "command": " ".join(sys.argv),
-        "git": git_info(),
-        "config": {
-            "path": str(config.path),
-            "sha256": config.sha256,
-            "raw": config.raw,
-            "resolved": {
-                "data_path": str(config.data_path),
-                "tokenizer_path": str(config.tokenizer_path),
-                "tap_config_path": str(config.tap_config_path),
-                "layout_path": str(config.layout_path),
-                "typed_share": config.typed_share,
-                "context_tokens": config.context_tokens,
-                "max_taps": config.max_taps,
-                "max_target_tokens": config.max_target_tokens,
-                "val_fraction": config.val_fraction,
-                "batch_size": config.batch_size,
-                "learning_rate": config.learning_rate,
-                "min_learning_rate": config.min_learning_rate,
-                "warmup_steps": config.warmup_steps,
-                "minutes": config.minutes,
-                "max_steps": config.max_steps,
-                "dtype": effective_dtype,
-                "dtype_requested": config.dtype,
-                "teacher": None if teacher is None else {
-                    "path": str(config.teacher_path),
-                    "cache_sha256": teacher.sha256,
-                    "contexts": len(teacher.rows),
-                    "top": teacher.top,
-                    "weight": config.teacher_weight,
-                    "share": config.teacher_share,
+    if resume:
+        assert old_manifest is not None and payload is not None
+        manifest = old_manifest
+        manifest["status"] = "running"
+        manifest["command"] = " ".join(sys.argv)
+        manifest["git"] = git_info()
+        manifest.setdefault("resumes", []).append(
+            {
+                "at": started_at,
+                "checkpoint": str(checkpoint_path),
+                "step": int(payload["step"]),
+                "command": " ".join(sys.argv),
+                "git": git_info(),
+            }
+        )
+        step = int(payload["step"])
+        input_tokens = int(payload["input_tokens"])
+        target_token_count = int(payload["target_tokens"])
+        examples_seen = int(payload.get("examples_seen", 0))
+        prior_seconds = float(payload.get("seconds", 0.0))
+        history = [
+            entry
+            for entry in payload.get("history", [])
+            if int(entry.get("step", 0)) <= step
+        ]
+        best = manifest.get("best")
+        if best is not None and (
+            int(best.get("step", -1)) > step
+            or not Path(best.get("path", "")).is_file()
+        ):
+            best = None
+        previous_peak = manifest["training"].get("peak_memory_bytes")
+        previous_peak_reserved = manifest["training"].get(
+            "peak_memory_reserved_bytes"
+        )
+        manifest["checkpoints"] = _existing_checkpoints(
+            manifest.get("checkpoints", [])
+        )
+        manifest["best"] = best
+        manifest["training"]["history"] = history
+        last_step_checkpoint: int | None = (
+            step if checkpoint_path.name.startswith("step-") else None
+        )
+        print(
+            f"{config.name}: resuming {checkpoint_path.name} at step {step:,} "
+            f"after {prior_seconds:,.0f}s of training"
+        )
+    else:
+        manifest = {
+            "schema": 1,
+            "name": config.name,
+            "status": "running",
+            "started_at": started_at,
+            "run_dir": str(run_dir),
+            "command": " ".join(sys.argv),
+            "git": git_info(),
+            "config": {
+                "path": str(config.path),
+                "sha256": config.sha256,
+                "raw": config.raw,
+                "resolved": {
+                    "data_path": str(config.data_path),
+                    "tokenizer_path": str(config.tokenizer_path),
+                    "tap_config_path": str(config.tap_config_path),
+                    "layout_path": str(config.layout_path),
+                    "typed_share": config.typed_share,
+                    "context_tokens": config.context_tokens,
+                    "max_taps": config.max_taps,
+                    "max_target_tokens": config.max_target_tokens,
+                    "val_fraction": config.val_fraction,
+                    "batch_size": config.batch_size,
+                    "learning_rate": config.learning_rate,
+                    "min_learning_rate": config.min_learning_rate,
+                    "warmup_steps": config.warmup_steps,
+                    "minutes": config.minutes,
+                    "max_steps": config.max_steps,
+                    "dtype": effective_dtype,
+                    "dtype_requested": config.dtype,
+                    "teacher": None if teacher is None else {
+                        "path": str(config.teacher_path),
+                        "cache_sha256": teacher.sha256,
+                        "contexts": len(teacher.rows),
+                        "top": teacher.top,
+                        "weight": config.teacher_weight,
+                        "share": config.teacher_share,
+                    },
                 },
             },
-        },
-        "data": examples.stats,
-        "tokenizer": {
-            "path": str(tokenizer.path),
-            "model_sha256": tokenizer.model_sha256,
-            "vocab_size": tokenizer.vocab_size,
-            "bos_id": tokenizer.bos_id,
-            "eos_id": tokenizer.eos_id,
-            "pad_id": tokenizer.pad_id,
-            "typed_start_id": tokenizer.typed_start_id,
-            "typed_end_id": tokenizer.typed_end_id,
-            "letter_token_ids": list(tokenizer.letter_token_ids),
-        },
-        "taps": {
-            "config_path": str(config.tap_config_path),
-            "config_sha256": sha256_file(config.tap_config_path),
-            "layout_path": str(config.layout_path),
-            "layout_sha256": sha256_file(config.layout_path),
-            "settings": tap_settings(tap_config),
-        },
-        "model": {
-            "parameters": model.parameter_count(),
-            "config": asdict(config.model),
-        },
-        "device": {
-            "type": device.type,
-            "name": (
-                torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
-            ),
-            "torch": torch.__version__,
-            "hip": torch.version.hip,
-            "total_memory_bytes": (
-                torch.cuda.get_device_properties(0).total_memory
-                if device.type == "cuda"
-                else None
-            ),
-        },
-        "training": {
-            "steps": 0,
-            "examples": 0,
-            "input_tokens": 0,
-            "target_tokens": 0,
-            "seconds": 0.0,
-            "tokens_per_second": 0.0,
-            "peak_memory_bytes": None,
-            "peak_memory_reserved_bytes": None,
-            "final_train_loss": None,
-            "final_validation": None,
-            "history": [],
-        },
-        "checkpoints": [],
-        "export": None,
-    }
-    write_manifest(manifest_path, manifest)
+            "data": examples.stats,
+            "tokenizer": {
+                "path": str(tokenizer.path),
+                "model_sha256": tokenizer.model_sha256,
+                "vocab_size": tokenizer.vocab_size,
+                "bos_id": tokenizer.bos_id,
+                "eos_id": tokenizer.eos_id,
+                "pad_id": tokenizer.pad_id,
+                "typed_start_id": tokenizer.typed_start_id,
+                "typed_end_id": tokenizer.typed_end_id,
+                "letter_token_ids": list(tokenizer.letter_token_ids),
+            },
+            "taps": {
+                "config_path": str(config.tap_config_path),
+                "config_sha256": sha256_file(config.tap_config_path),
+                "layout_path": str(config.layout_path),
+                "layout_sha256": sha256_file(config.layout_path),
+                "settings": tap_settings(tap_config),
+            },
+            "model": {
+                "parameters": model.parameter_count(),
+                "config": asdict(config.model),
+            },
+            "device": {
+                "type": device.type,
+                "name": (
+                    torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+                ),
+                "torch": torch.__version__,
+                "hip": torch.version.hip,
+                "total_memory_bytes": (
+                    torch.cuda.get_device_properties(0).total_memory
+                    if device.type == "cuda"
+                    else None
+                ),
+            },
+            "training": {
+                "steps": 0,
+                "examples": 0,
+                "input_tokens": 0,
+                "target_tokens": 0,
+                "seconds": 0.0,
+                "tokens_per_second": 0.0,
+                "peak_memory_bytes": None,
+                "peak_memory_reserved_bytes": None,
+                "final_train_loss": None,
+                "final_validation": None,
+                "history": [],
+            },
+            "checkpoints": [],
+            "best": None,
+            "resumes": [],
+            "export": None,
+        }
+        step = 0
+        input_tokens = 0
+        target_token_count = 0
+        examples_seen = 0
+        prior_seconds = 0.0
+        history = []
+        best = None
+        previous_peak = None
+        previous_peak_reserved = None
+        last_step_checkpoint = None
 
-    history: list[dict[str, Any]] = []
-    recent: list[float] = []
-    step = 0
-    input_tokens = 0
-    target_token_count = 0
-    examples_seen = 0
     train_started = time.monotonic()
     last_log = train_started
+    last_checkpoint_elapsed = prior_seconds
+    elapsed = prior_seconds
+    recent: list[float] = []
     window_loss = 0.0
     window_steps = 0
     window_tokens = 0
     window_distill = 0.0
     window_distill_steps = 0
+    stopped = False
+
+    def elapsed_now() -> float:
+        return prior_seconds + time.monotonic() - train_started
+
+    def write_checkpoint(
+        path: Path,
+        validation: dict[str, float | None] | None = None,
+        seconds: float | None = None,
+    ) -> dict[str, Any]:
+        saved = save_checkpoint(
+            path,
+            model,
+            optimizer,
+            step,
+            input_tokens,
+            target_token_count,
+            examples_seen,
+            config,
+            examples,
+            tokenizer,
+            history,
+            seconds=elapsed_now() if seconds is None else seconds,
+            sampler_state=sampler_state,
+            teacher_state=teacher_state,
+            validation=validation,
+        )
+        return saved
+
+    def record_step_checkpoint(seconds: float | None = None) -> None:
+        nonlocal last_checkpoint_elapsed, last_step_checkpoint
+        elapsed_here = elapsed_now() if seconds is None else seconds
+        saved = write_checkpoint(
+            run_dir / f"step-{step:06d}.pt", seconds=elapsed_here
+        )
+        manifest["checkpoints"].append(saved)
+        files = sorted(
+            run_dir.glob("step-*.pt"),
+            key=lambda path: int(path.stem.split("-")[1]),
+        )
+        for old in files[: -config.checkpoint_keep]:
+            old.unlink(missing_ok=True)
+        manifest["checkpoints"] = _existing_checkpoints(manifest["checkpoints"])
+        last_checkpoint_elapsed = elapsed_here
+        last_step_checkpoint = step
+        _write_training(
+            manifest,
+            step=step,
+            examples_seen=examples_seen,
+            input_tokens=input_tokens,
+            target_token_count=target_token_count,
+            elapsed=elapsed_here,
+            history=history,
+        )
+        write_manifest(manifest_path, manifest)
 
     print(
         f"{config.name}: {model.parameter_count():,} parameters on {manifest['device']['name']}"
@@ -926,7 +1292,10 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
 
     try:
         while True:
-            elapsed = time.monotonic() - train_started
+            elapsed = elapsed_now()
+            if stop.is_set():
+                stopped = True
+                break
             if total_seconds is not None and elapsed >= total_seconds:
                 break
             if config.max_steps is not None and step >= config.max_steps:
@@ -997,10 +1366,12 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 window_distill += float(distill.detach())
                 window_distill_steps += 1
             window_tokens += tokens_here
+            sampler_state = raw[2]["sampler"]
+            teacher_state = raw[2]["teacher_rng"]
 
             now = time.monotonic()
+            elapsed = elapsed_now()
             if step % config.log_every == 0 or now - last_log > 5.0:
-                elapsed_now = now - train_started
                 mean_loss = window_loss / max(1, window_steps)
                 rate_now = window_tokens / max(1e-9, now - last_log)
                 mean_distill = (
@@ -1009,13 +1380,13 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 print(
                     f"  step {step:,}  loss {mean_loss:.4f}  lr {rate:.2e}  "
                     + (f"teacher {mean_distill:.4f}  " if mean_distill is not None else "")
-                    + f"{rate_now:,.0f} tok/s  {elapsed_now:,.0f}s",
+                    + f"{rate_now:,.0f} tok/s  {elapsed:,.0f}s",
                     flush=True,
                 )
                 history.append(
                     {
                         "step": step,
-                        "seconds": round(elapsed_now, 2),
+                        "seconds": round(elapsed, 2),
                         "train_loss": mean_loss,
                         "teacher_loss": mean_distill,
                         "learning_rate": rate,
@@ -1043,7 +1414,7 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                 history.append(
                     {
                         "step": step,
-                        "seconds": round(time.monotonic() - train_started, 2),
+                        "seconds": round(elapsed_now(), 2),
                         "validation": validation,
                     }
                 )
@@ -1053,59 +1424,85 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
                     f"typed {validation['typed'] if validation['typed'] is not None else 'n/a'}",
                     flush=True,
                 )
-                manifest["training"]["history"] = history
+                score = validation_score(validation)
+                if score is not None and (best is None or score < best["score"]):
+                    saved = write_checkpoint(
+                        run_dir / "best.pt", validation=validation
+                    )
+                    best = {
+                        "path": saved["path"],
+                        "step": step,
+                        "score": score,
+                        "bytes": saved["bytes"],
+                        "sha256": saved["sha256"],
+                        "validation": validation,
+                    }
+                    manifest["best"] = best
+                _write_training(
+                    manifest,
+                    step=step,
+                    examples_seen=examples_seen,
+                    input_tokens=input_tokens,
+                    target_token_count=target_token_count,
+                    elapsed=elapsed_now(),
+                    history=history,
+                )
                 write_manifest(manifest_path, manifest)
 
-            if config.checkpoint_every and step % config.checkpoint_every == 0:
-                checkpoint_path = run_dir / f"step-{step:06d}.pt"
-                saved = save_checkpoint(
-                    checkpoint_path,
-                    model,
-                    optimizer,
-                    step,
-                    input_tokens,
-                    target_token_count,
-                    config,
-                    examples,
-                    tokenizer,
-                    history,
+            elapsed = elapsed_now()
+            if step != last_step_checkpoint and (
+                (config.checkpoint_every and step % config.checkpoint_every == 0)
+                or (
+                    config.checkpoint_minutes > 0
+                    and elapsed - last_checkpoint_elapsed
+                    >= config.checkpoint_minutes * 60.0
                 )
-                manifest["checkpoints"].append(saved)
-                manifest["training"].update(
-                    {
-                        "steps": step,
-                        "examples": examples_seen,
-                        "input_tokens": input_tokens,
-                        "target_tokens": target_token_count,
-                        "seconds": round(time.monotonic() - train_started, 2),
-                        "tokens_per_second": round(
-                            input_tokens
-                            / max(1e-9, time.monotonic() - train_started),
-                            1,
-                        ),
-                    }
-                )
-                write_manifest(manifest_path, manifest)
+            ):
+                record_step_checkpoint()
 
         if device.type == "cuda":
             torch.cuda.synchronize()
-        elapsed = time.monotonic() - train_started
+        elapsed = elapsed_now()
         prefetcher.close()
     except BaseException as error:
         prefetcher.close(check=False)
+        elapsed = elapsed_now()
         manifest["status"] = "failed"
         manifest["error"] = f"{type(error).__name__}: {error}"
-        manifest["training"].update(
-            {
-                "steps": step,
-                "examples": examples_seen,
-                "input_tokens": input_tokens,
-                "target_tokens": target_token_count,
-                "seconds": round(time.monotonic() - train_started, 2),
-            }
+        _write_training(
+            manifest,
+            step=step,
+            examples_seen=examples_seen,
+            input_tokens=input_tokens,
+            target_token_count=target_token_count,
+            elapsed=elapsed,
+            history=history,
         )
         write_manifest(manifest_path, manifest)
         raise
+
+    if stopped:
+        if step != last_step_checkpoint:
+            record_step_checkpoint(seconds=elapsed)
+        manifest["status"] = "stopped"
+        manifest["stopped_at"] = datetime.now(timezone.utc).isoformat(
+            timespec="seconds"
+        )
+        _write_training(
+            manifest,
+            step=step,
+            examples_seen=examples_seen,
+            input_tokens=input_tokens,
+            target_token_count=target_token_count,
+            elapsed=elapsed,
+            history=history,
+        )
+        write_manifest(manifest_path, manifest)
+        print(
+            f"stopped at step {step:,} after {elapsed:,.0f}s; "
+            f"resume with --resume --run {run_dir}"
+        )
+        return 0
 
     validation = evaluate(
         model,
@@ -1124,6 +1521,18 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
             "validation": validation,
         }
     )
+    score = validation_score(validation)
+    if score is not None and (best is None or score < best["score"]):
+        saved = write_checkpoint(final_path.with_name("best.pt"), validation=validation)
+        best = {
+            "path": saved["path"],
+            "step": step,
+            "score": score,
+            "bytes": saved["bytes"],
+            "sha256": saved["sha256"],
+            "validation": validation,
+        }
+        manifest["best"] = best
     final = save_checkpoint(
         final_path,
         model,
@@ -1131,10 +1540,15 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
         step,
         input_tokens,
         target_token_count,
+        examples_seen,
         config,
         examples,
         tokenizer,
         history,
+        seconds=elapsed,
+        sampler_state=sampler_state,
+        teacher_state=teacher_state,
+        validation=validation,
     )
     manifest["checkpoints"].append(final)
     peak_memory = (
@@ -1143,25 +1557,31 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     peak_reserved = (
         torch.cuda.max_memory_reserved() if device.type == "cuda" else None
     )
+    if peak_memory is not None and previous_peak is not None:
+        peak_memory = max(peak_memory, previous_peak)
+    if peak_reserved is not None and previous_peak_reserved is not None:
+        peak_reserved = max(peak_reserved, previous_peak_reserved)
     manifest["status"] = "finished"
     manifest["finished_at"] = datetime.now(timezone.utc).isoformat(
         timespec="seconds"
     )
+    _write_training(
+        manifest,
+        step=step,
+        examples_seen=examples_seen,
+        input_tokens=input_tokens,
+        target_token_count=target_token_count,
+        elapsed=elapsed,
+        history=history,
+    )
     manifest["training"].update(
         {
-            "steps": step,
-            "examples": examples_seen,
-            "input_tokens": input_tokens,
-            "target_tokens": target_token_count,
-            "seconds": round(elapsed, 2),
-            "tokens_per_second": round(input_tokens / max(1e-9, elapsed), 1),
             "peak_memory_bytes": peak_memory,
             "peak_memory_reserved_bytes": peak_reserved,
             "final_train_loss": (
                 sum(recent) / len(recent) if recent else None
             ),
             "final_validation": validation,
-            "history": history,
         }
     )
     write_manifest(manifest_path, manifest)
@@ -1180,9 +1600,55 @@ def run(config: RunConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+_STOP = threading.Event()
+
+
 def _terminate(signum: int, _frame: Any) -> None:
-    """Turn SIGTERM into an exception, so the run closes its builder."""
-    raise SystemExit(128 + signum)
+    """Ask the training loop to stop at its next safe point.
+
+    The loop then closes the forked builder and writes a checkpoint, so a
+    stop loses at most the step in progress.  A second signal still ends the
+    process at once, for when something is stuck.
+    """
+    if _STOP.is_set():
+        raise SystemExit(128 + signum)
+    _STOP.set()
+
+
+class _Tee:
+    """Console output that also goes to a log file, opened on first write.
+
+    The file is not opened until something is printed.  That matters for a
+    new run: the log lives in the run directory, and training refuses a run
+    directory that already holds files, so log creation must come after that
+    check.  The file's parent directory must exist; nothing here creates it,
+    so a mistyped log path cannot quietly create a run directory either.
+    """
+
+    def __init__(self, stream: Any, path: Path) -> None:
+        self._stream = stream
+        self._path = path
+        self._handle: Any = None
+
+    def _file(self) -> Any:
+        if self._handle is None:
+            self._handle = self._path.open("a", encoding="utf-8", buffering=1)
+        return self._handle
+
+    def write(self, text: str) -> int:
+        try:
+            self._file().write(text)
+        except OSError:
+            pass  # a lost log must not stop training
+        return self._stream.write(text)
+
+    def flush(self) -> None:
+        if self._handle is not None:
+            self._handle.flush()
+        self._stream.flush()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1191,6 +1657,9 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _terminate)
     args = parse_args(argv)
     config = apply_overrides(load_run_config(args.config), args)
+    if args.log is not None:
+        sys.stdout = _Tee(sys.stdout, args.log)
+        sys.stderr = _Tee(sys.stderr, args.log)
     return run(config, args)
 
 

@@ -117,7 +117,7 @@ train_run() {
 
 evaluate_run() {
   local run=$1
-  if ! compgen -G "$run/gguf/model-q*.gguf" >/dev/null; then
+  if ! ls -- "$run"/gguf/model-q*.gguf >/dev/null 2>&1; then
     log "exporting $run"
     python -m keyboard_model.export --run "$run"
   fi

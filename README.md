@@ -72,6 +72,14 @@ The model is a small Llama (8 layers, width 512, about 30M parameters) that read
 # Train for the minutes set in configs/train.toml (10 by default).
 python -m keyboard_model.train --run runs/smoke
 
+# Carry on from a run's latest checkpoint. The schedule still plans for the
+# whole --minutes budget, not for each piece.
+python -m keyboard_model.train --run runs/smoke --resume
+
+# The full 24-hour run in configs/full.toml, then export and score its best
+# checkpoint on 5,000 held-out words. Starting it needs the owner's go.
+nix develop --command bash scripts/full_run.sh
+
 # Write next-word and typo examples from the checkpoint.
 python -m keyboard_model.predict --run runs/smoke --device cuda
 

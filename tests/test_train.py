@@ -6,6 +6,9 @@ import json
 import os
 import shutil
 import subprocess
+import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -211,3 +214,283 @@ def test_export_builds_a_q6_k_gguf_llama_cpp_can_load(trained):
     samples = json.loads((trained / "samples.json").read_text(encoding="utf-8"))
     assert len(samples["next_word"]) == 5
     assert len(samples["typo"]) == 5
+
+
+def _resume_config(trained, **changes):
+    from keyboard_model.train import load_run_config
+
+    return replace(load_run_config(trained.parent / "tiny.toml"), **changes)
+
+
+def _stopping_save(real, step, event):
+    """Save as usual, then ask the loop to stop after this checkpoint."""
+
+    def save_then_stop(*args, **kwargs):
+        saved = real(*args, **kwargs)
+        if saved["step"] == step:
+            event.set()
+        return saved
+
+    return save_then_stop
+
+
+def test_a_resumed_run_matches_the_uninterrupted_run(trained, tmp_path, monkeypatch):
+    """N steps in one go, against N/2 then a stop and a resume to N."""
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=4,
+        eval_every=0,
+        checkpoint_every=1,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    full = tmp_path / "full"
+    assert training.run(config, SimpleNamespace(run=full, dry_run=False)) == 0
+
+    split = tmp_path / "split"
+    stop = threading.Event()
+    real = training.save_checkpoint
+    monkeypatch.setattr(
+        training, "save_checkpoint", _stopping_save(real, 2, stop)
+    )
+    assert (
+        training.run(config, SimpleNamespace(run=split, dry_run=False), stop=stop)
+        == 0
+    )
+    stopped = read_manifest(split / "manifest.json")
+    assert stopped["status"] == "stopped"
+    assert stopped["training"]["steps"] == 2
+
+    monkeypatch.setattr(training, "save_checkpoint", real)
+    assert (
+        training.run(
+            config, SimpleNamespace(run=split, dry_run=False, resume=True)
+        )
+        == 0
+    )
+    resumed = read_manifest(split / "manifest.json")
+    assert resumed["status"] == "finished"
+    assert resumed["training"]["steps"] == 4
+    assert len(resumed["resumes"]) == 1
+    assert resumed["resumes"][0]["step"] == 2
+
+    full_payload = torch.load(full / "final.pt", map_location="cpu", weights_only=False)
+    split_payload = torch.load(split / "final.pt", map_location="cpu", weights_only=False)
+    assert full_payload["step"] == split_payload["step"] == 4
+    for name, tensor in full_payload["model"].items():
+        assert torch.equal(tensor, split_payload["model"][name]), name
+    for key, state in full_payload["optimizer"]["state"].items():
+        for name, value in state.items():
+            other = split_payload["optimizer"]["state"][key][name]
+            if isinstance(value, torch.Tensor):
+                assert torch.equal(value, other), f"optimizer {key}.{name}"
+            else:
+                assert value == other, f"optimizer {key}.{name}"
+
+    def rates(manifest):
+        return [
+            entry["learning_rate"]
+            for entry in manifest["training"]["history"]
+            if "learning_rate" in entry
+        ]
+
+    assert rates(resumed) == rates(read_manifest(full / "manifest.json"))
+
+
+def test_resume_can_start_from_a_best_checkpoint(trained, tmp_path, monkeypatch):
+    """best.pt can be newer than the last step file."""
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=4,
+        eval_every=1,
+        checkpoint_every=10,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    full = tmp_path / "best-full"
+    assert training.run(config, SimpleNamespace(run=full, dry_run=False)) == 0
+
+    split = tmp_path / "best-split"
+    stop = threading.Event()
+    real = training.save_checkpoint
+    monkeypatch.setattr(
+        training, "save_checkpoint", _stopping_save(real, 2, stop)
+    )
+    assert (
+        training.run(config, SimpleNamespace(run=split, dry_run=False), stop=stop)
+        == 0
+    )
+    assert (split / "best.pt").is_file()
+    assert training.latest_checkpoint(split).name == "best.pt"
+    stop.clear()
+    monkeypatch.setattr(training, "save_checkpoint", real)
+    assert (
+        training.run(
+            config, SimpleNamespace(run=split, dry_run=False, resume=True), stop=stop
+        )
+        == 0
+    )
+    resumed = read_manifest(split / "manifest.json")
+    assert resumed["status"] == "finished"
+    assert Path(resumed["resumes"][0]["checkpoint"]).name == "best.pt"
+    full_payload = torch.load(full / "final.pt", map_location="cpu", weights_only=False)
+    split_payload = torch.load(split / "final.pt", map_location="cpu", weights_only=False)
+    for name, tensor in full_payload["model"].items():
+        assert torch.equal(tensor, split_payload["model"][name]), name
+
+
+def test_resume_refuses_settings_that_changed(trained, tmp_path, monkeypatch):
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=4,
+        eval_every=0,
+        checkpoint_every=1,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    run_dir = tmp_path / "changed"
+    stop = threading.Event()
+    real = training.save_checkpoint
+    monkeypatch.setattr(
+        training, "save_checkpoint", _stopping_save(real, 2, stop)
+    )
+    assert (
+        training.run(config, SimpleNamespace(run=run_dir, dry_run=False), stop=stop)
+        == 0
+    )
+    monkeypatch.setattr(training, "save_checkpoint", real)
+    changed = replace(config, learning_rate=config.learning_rate * 2)
+    with pytest.raises(ValueError, match="different settings: learning_rate"):
+        training.run(
+            changed, SimpleNamespace(run=run_dir, dry_run=False, resume=True)
+        )
+
+
+def test_old_checkpoints_are_pruned_and_the_best_is_kept(trained, tmp_path):
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=6,
+        eval_every=1,
+        checkpoint_every=1,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    run_dir = tmp_path / "pruned"
+    assert training.run(config, SimpleNamespace(run=run_dir, dry_run=False)) == 0
+
+    steps = sorted(path.name for path in run_dir.glob("step-*.pt"))
+    assert steps == ["step-000004.pt", "step-000005.pt", "step-000006.pt"]
+    assert (run_dir / "best.pt").is_file()
+    manifest = read_manifest(run_dir / "manifest.json")
+    assert all(
+        Path(checkpoint["path"]).is_file()
+        for checkpoint in manifest["checkpoints"]
+    )
+    assert len({checkpoint["path"] for checkpoint in manifest["checkpoints"]}) == len(
+        manifest["checkpoints"]
+    )
+    scores = [
+        entry["validation"]["next"]
+        for entry in manifest["training"]["history"]
+        if entry.get("validation") and entry["validation"]["next"] is not None
+    ]
+    best_score = min(scores)
+    best = torch.load(run_dir / "best.pt", map_location="cpu", weights_only=False)
+    assert best["validation"]["next"] == pytest.approx(best_score)
+    assert manifest["best"]["score"] == pytest.approx(best_score)
+    best_steps = [
+        entry["step"]
+        for entry in manifest["training"]["history"]
+        if entry.get("validation")
+        and entry["validation"]["next"] == pytest.approx(best_score)
+    ]
+    assert best["step"] in best_steps
+
+
+def test_checkpoints_can_be_timed_instead_of_every_n_steps(trained, tmp_path):
+    import keyboard_model.train as training
+
+    config = _resume_config(
+        trained,
+        max_steps=300,
+        eval_every=0,
+        checkpoint_every=0,
+        checkpoint_minutes=0.001,
+        checkpoint_keep=3,
+        log_every=100,
+    )
+    run_dir = tmp_path / "timed"
+    assert training.run(config, SimpleNamespace(run=run_dir, dry_run=False)) == 0
+    steps = sorted(int(path.stem.split("-")[1]) for path in run_dir.glob("step-*.pt"))
+    assert steps, "no checkpoint was written by time"
+
+
+def test_minutes_count_across_resumes(trained, tmp_path, monkeypatch):
+    """A resumed run stops at the total, not at another full piece."""
+    import keyboard_model.train as training
+
+    total = 5.0
+    config = _resume_config(
+        trained,
+        max_steps=None,
+        minutes=total / 60.0,
+        eval_every=0,
+        checkpoint_every=1,
+        checkpoint_minutes=0.0,
+        checkpoint_keep=3,
+        log_every=1,
+    )
+    run_dir = tmp_path / "budget"
+    stop = threading.Event()
+    real = training.save_checkpoint
+    monkeypatch.setattr(
+        training, "save_checkpoint", _stopping_save(real, 2, stop)
+    )
+    assert (
+        training.run(config, SimpleNamespace(run=run_dir, dry_run=False), stop=stop)
+        == 0
+    )
+    monkeypatch.setattr(training, "save_checkpoint", real)
+
+    checkpoint = training.latest_checkpoint(run_dir)
+    assert checkpoint is not None and checkpoint.name == "step-000002.pt"
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    # As if the run had been training for all but the last 50 ms of its budget.
+    payload["seconds"] = total - 0.05
+    torch.save(payload, checkpoint)
+
+    started = time.monotonic()
+    assert (
+        training.run(
+            config, SimpleNamespace(run=run_dir, dry_run=False, resume=True)
+        )
+        == 0
+    )
+    took = time.monotonic() - started
+    manifest = read_manifest(run_dir / "manifest.json")
+    assert manifest["status"] == "finished"
+    assert manifest["training"]["seconds"] >= total
+    assert manifest["training"]["seconds"] < total + 1.5
+    assert took < 2.5, "the resume restarted the whole time limit"
+    assert manifest["training"]["history"][-1]["seconds"] >= total - 0.1
+
+    before = (run_dir / "manifest.json").read_text(encoding="utf-8")
+    assert (
+        training.run(
+            config, SimpleNamespace(run=run_dir, dry_run=False, resume=True)
+        )
+        == 0
+    )
+    assert (run_dir / "manifest.json").read_text(encoding="utf-8") == before
