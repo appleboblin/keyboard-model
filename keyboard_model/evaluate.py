@@ -19,6 +19,15 @@ put one copy of a document in each half of the split (#17).  Taps are random,
 so typed examples are compared by context and target only.  The report always
 says whether the filter ran and how many examples it dropped from each pool.
 
+A pool of up to ``FULL_SHUFFLE_LIMIT`` held-out words (a 1% build's) is
+shuffled whole, as it always was.  A bigger one (a full build holds out about
+50M) is drawn from lazily, and ``--unseen-only`` then checks only the drawn
+words against the training-word hashes, which the first such run saves next to
+the build's examples cache (#35).  ``draw`` in the report says which, and on
+the lazy path ``dropped`` counts drawn words only (the typed count is null);
+``drawn`` is how many next words that count is out of.
+Typed prompts carry at most ``max_taps`` taps, as training and the app do.
+
     python -m keyboard_model.evaluate --run runs/smoke --words 1000
     python -m keyboard_model.evaluate --run runs/smoke --words 1000 --unseen-only
 """
@@ -27,10 +36,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
+import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -39,10 +51,12 @@ import numpy as np
 import torch
 
 from .data import (
+    EXAMPLES_CACHE_DIR,
     IGNORE_INDEX,
     TokenizerInfo,
     TrainingExample,
     blend_tap_tokens,
+    examples_cache_key,
     load_or_build_examples,
     load_tokenizer,
 )
@@ -266,15 +280,20 @@ def _word_hashes(examples: Any, words: np.ndarray) -> np.ndarray:
         target_hashes = _range_hashes(examples.tokens, target_starts, target_lengths)
         if exceptions.any():
             # A word sharing a piece with the text around it keeps its own
-            # pieces; hash those, and use their real length.
+            # pieces; hash those, and use their real length.  All of a chunk's
+            # exceptions at once: a full build has about 57M of them (#35).
+            rows = np.flatnonzero(exceptions)
+            found = np.searchsorted(
+                examples.exception_words,
+                chunk[rows].astype(examples.exception_words.dtype),
+            )
+            first = np.asarray(examples.exception_offsets[found], dtype=np.int64)
+            stop = np.asarray(examples.exception_offsets[found + 1], dtype=np.int64)
             target_lengths = target_lengths.copy()
-            empty = np.zeros(1, dtype=np.int64)
-            for position in np.flatnonzero(exceptions):
-                target = np.asarray(examples.target(int(chunk[position])), dtype=np.int64)
-                target_hashes[position] = _range_hashes(
-                    target, empty, np.asarray([target.size], dtype=np.int64)
-                )[0]
-                target_lengths[position] = target.size
+            target_hashes[rows] = _range_hashes(
+                examples.exception_targets, first, stop - first
+            )
+            target_lengths[rows] = stop - first
         hashes[start : start + len(chunk)] = (
             context_hashes * _WORD_HASH_CONTEXT
             ^ target_hashes * _WORD_HASH_TARGET
@@ -298,10 +317,10 @@ def unseen_pools(examples: Any) -> tuple[np.ndarray, np.ndarray, dict[str, int]]
     kept = held_out[~np.isin(_word_hashes(examples, held_out), seen)]
 
     next_pool = np.asarray(examples.val_next_pool)
-    next_keep = np.isin(next_pool, kept)
+    next_keep = np.isin(next_pool, kept.astype(next_pool.dtype))
     typed_pool = np.asarray(examples.val_typed_pool)
     if typed_pool.size:
-        typed_keep = np.isin(typed_pool[:, 0], kept)
+        typed_keep = np.isin(typed_pool[:, 0], kept.astype(typed_pool.dtype))
     else:
         typed_keep = np.zeros(0, dtype=bool)
     dropped = {
@@ -309,6 +328,108 @@ def unseen_pools(examples: Any) -> tuple[np.ndarray, np.ndarray, dict[str, int]]
         "typed": int(typed_keep.size - typed_keep.sum()),
     }
     return next_pool[next_keep], typed_pool[typed_keep], dropped
+
+
+# Up to this many held-out next words, the pool is listed and shuffled whole,
+# as before #35, so the 1% builds' scores stay reproducible.  A bigger pool
+# (a full build holds out about 50M words) is drawn from lazily instead.
+FULL_SHUFFLE_LIMIT = 4_000_000
+# Bump when ``_word_hashes`` changes, so an old saved file is not reused.
+TRAINING_HASHES_VERSION = 1
+# Training words hashed per block while the sorted file is built.
+_TRAINING_HASH_BLOCK = 4_000_000
+# Held-out candidates drawn and checked at once on the lazy path.
+_DRAW_BLOCK = 4096
+# The lazy path stops drawing after this many candidates per word asked for,
+# so a pool that --unseen-only or the plain-word check almost empties is not
+# scanned whole; it then scores the words it found.
+_DRAW_LIMIT_PER_WORD = 100
+
+
+def training_hashes(
+    examples: Any, directory: Path | None = None, log: Any = print
+) -> np.ndarray:
+    """The sorted hashes of every training word, for ``--unseen-only``.
+
+    With ``directory`` (the run's examples cache), they are computed once,
+    saved there and memory-mapped after that; a full build's file is about
+    7.6 GB.  The name records the context length, because the hashes depend
+    on it and the cache key does not.  Without a directory they are computed
+    in memory, which suits small builds.
+    """
+    name = (
+        f"training-hashes-c{int(examples.max_context_tokens)}"
+        f"-v{TRAINING_HASHES_VERSION}.npy"
+    )
+    if directory is not None and (directory / name).is_file():
+        return np.load(directory / name, mmap_mode="r")
+    count = int(examples.training_word_count)
+    temporary = None
+    if directory is not None:
+        _remove_dead_temporaries(directory, name)
+        needed = count * np.dtype(np.uint64).itemsize + (64 << 20)
+        free = shutil.disk_usage(directory).free
+        if free < needed:
+            # A memory-mapped write past a full disk is a SIGBUS that no
+            # cleanup can catch, so check first.
+            raise OSError(
+                f"training-word hashes need {needed / 1e9:.1f} GB in {directory}, "
+                f"{free / 1e9:.1f} GB free"
+            )
+        temporary = directory / f"{name}.tmp-{os.getpid()}"
+    started = time.monotonic()
+    try:
+        if temporary is None:
+            out = np.empty(count, dtype=np.uint64)
+        else:
+            out = np.lib.format.open_memmap(
+                temporary, mode="w+", dtype=np.uint64, shape=(count,)
+            )
+        position = 0
+        for start in range(0, int(examples.word_count), _TRAINING_HASH_BLOCK):
+            is_val = np.asarray(examples.is_val[start : start + _TRAINING_HASH_BLOCK])
+            words = start + np.flatnonzero(~is_val)
+            out[position : position + words.size] = _word_hashes(examples, words)
+            position += words.size
+        if position != count:
+            raise RuntimeError(f"hashed {position} training words, expected {count}")
+        out.sort()
+        if temporary is None:
+            return out
+        out.flush()
+        del out
+        os.replace(temporary, directory / name)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
+    log(f"saved {count:,} training-word hashes to {directory / name} in {time.monotonic() - started:.0f}s")
+    return np.load(directory / name, mmap_mode="r")
+
+
+def _remove_dead_temporaries(directory: Path, name: str) -> None:
+    """Delete half-written hash files whose writer is gone (killed, or out of
+    memory), so they don't pile up at 7.6 GB each on a full build."""
+    for path in directory.glob(f"{name}.tmp-*"):
+        match = re.fullmatch(re.escape(name) + r"\.tmp-(\d+)", path.name)
+        if match is None:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+        except ProcessLookupError:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            pass  # another user's live process
+
+
+def _lazy_order(size: int, rng: random.Random, limit: int):
+    """Up to ``limit`` pool positions in random order, without listing the pool."""
+    drawn: set[int] = set()
+    while len(drawn) < min(size, limit):
+        position = rng.randrange(size)
+        if position not in drawn:
+            drawn.add(position)
+            yield position
 
 
 def evaluate_checkpoint(
@@ -325,26 +446,81 @@ def evaluate_checkpoint(
     max_word_tokens: int = 12,
     bfloat16: bool | None = None,
     unseen_only: bool = False,
+    hash_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Score next word, typo fix per level and half-word completion."""
-    next_pool = np.asarray(examples.val_next_pool)
-    dropped = {"next_word": 0, "typed": 0}
-    if unseen_only:
-        next_pool, _typed_pool, dropped = unseen_pools(examples)
+    """Score next word, typo fix per level and half-word completion.
+
+    ``hash_dir`` is where ``--unseen-only`` keeps the training-word hashes on
+    a big pool (see ``training_hashes``).
+    """
+    next_pool = examples.val_next_pool
     if next_pool.size == 0:
         raise ValueError("the run has no held-out words to score (val_fraction is 0?)")
-    search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
     rng = random.Random(seed)
-    pool = [int(w) for w in next_pool]
-    rng.shuffle(pool)
-    chosen: list[tuple[int, str]] = []
-    for word in pool:
+
+    def eligible(word: int) -> str | None:
         text = tokenizer.decode(examples.target(word).tolist()).strip()
         letters = sum(1 for char in text if char.isalpha())
         if letters >= 2 and text.isascii() and all(c.isalpha() or c == "'" for c in text):
-            chosen.append((word, text))
-        if len(chosen) >= words:
-            break
+            return text
+        return None
+
+    chosen: list[tuple[int, str]] = []
+    if next_pool.size <= FULL_SHUFFLE_LIMIT:
+        draw = "full-shuffle"
+        dropped: dict[str, int | None] = {"next_word": 0, "typed": 0}
+        pool_array = np.asarray(next_pool)
+        drawn = int(pool_array.size)
+        if unseen_only:
+            pool_array, _typed_pool, dropped = unseen_pools(examples)
+            if pool_array.size == 0:
+                raise ValueError("the run has no held-out words to score (val_fraction is 0?)")
+        pool = [int(w) for w in pool_array]
+        rng.shuffle(pool)
+        for word in pool:
+            text = eligible(word)
+            if text is not None:
+                chosen.append((word, text))
+            if len(chosen) >= words:
+                break
+    else:
+        # Draw positions one block at a time and check only those, so the
+        # cost follows the words scored, not the size of the build (#35).
+        # Only drawn next words are checked against training, so the typed
+        # pool's count is not known here.
+        draw = "lazy"
+        dropped = {"next_word": 0, "typed": None}
+        drawn = 0
+        seen = training_hashes(examples, hash_dir) if unseen_only else None
+        order = _lazy_order(
+            int(next_pool.size), rng, limit=max(_DRAW_BLOCK, words * _DRAW_LIMIT_PER_WORD)
+        )
+        while len(chosen) < words:
+            positions = [position for _, position in zip(range(_DRAW_BLOCK), order)]
+            if not positions:
+                break
+            block = np.asarray(next_pool[np.asarray(positions, dtype=np.int64)], dtype=np.int64)
+            drawn += block.size
+            if seen is not None:
+                hashes = _word_hashes(examples, block)
+                found = np.searchsorted(seen, hashes)
+                inside = found < seen.size
+                trained = np.zeros(block.size, dtype=bool)
+                trained[inside] = np.asarray(seen[found[inside]]) == hashes[inside]
+                dropped["next_word"] += int(trained.sum())
+                block = block[~trained]
+            for word in block.tolist():
+                text = eligible(word)
+                if text is not None:
+                    chosen.append((word, text))
+                if len(chosen) >= words:
+                    break
+        if not chosen:
+            raise ValueError(
+                f"the run has no held-out words to score: none of {drawn:,} drawn "
+                f"was a plain word{' never trained on' if unseen_only else ''}"
+            )
+    search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
     targets = [text for _, text in chosen]
 
     def run(prompts: list[Prompt]) -> list[list[str]]:
@@ -353,16 +529,25 @@ def evaluate_checkpoint(
             out.extend(search.words(prompts[start : start + batch]))
         return out
 
+    max_taps = getattr(examples, "max_taps", None)
+
     def tapped(text: str, level_name: str, half: bool, stream: random.Random) -> tuple[np.ndarray, np.ndarray]:
         taps = simulate_word(text, layout, tap_config.level(level_name), stream).taps
         if half:
             taps = taps[: max(1, len(taps) // 2)]
+        if max_taps is not None:
+            # Training examples and the app send at most max_taps taps (#33).
+            taps = taps[:max_taps]
         return blend_tap_tokens(taps, layout, tap_config, tokenizer)
 
     report: dict[str, Any] = {
         "words": len(chosen),
         "seed": seed,
         "unseen_only": unseen_only,
+        "draw": draw,
+        # Held-out next words the dropped count is out of: the whole pool on
+        # the full shuffle, the drawn blocks on the lazy path.
+        "drawn": drawn,
         "dropped": dropped,
     }
     examples_out: dict[str, list[dict[str, Any]]] = {}
@@ -431,6 +616,9 @@ class LoadedRun:
     checkpoint: Path
     max_word_tokens: int = 12
     bfloat16: bool = True
+    # The examples cache this run's build loads from, if any; --unseen-only
+    # keeps its training-word hashes there.
+    hash_dir: Path | None = None
 
 
 def _check_files_unchanged(manifest: dict[str, Any]) -> None:
@@ -464,22 +652,31 @@ def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> 
     # out every val_every-th document by position, so score them on that split
     # rather than the new one, which would hold out documents they trained on.
     split_rule = manifest["data"].get("split_rule", "doc-index")
-    examples = load_or_build_examples(
-        Path(resolved["data_path"]),
-        tokenizer,
-        layout,
-        tap_config,
+    cache_settings = dict(
         seed=int(manifest["config"]["raw"]["seed"]),
-        max_context_tokens=int(resolved["context_tokens"]),
         max_taps=int(resolved["max_taps"]),
         max_target_tokens=int(resolved["max_target_tokens"]),
         val_fraction=float(resolved["val_fraction"]),
         split_rule=split_rule,
     )
+    hash_dir = (
+        Path(resolved["data_path"])
+        / EXAMPLES_CACHE_DIR
+        / examples_cache_key(Path(resolved["data_path"]), tokenizer, **cache_settings)
+    )
+    examples = load_or_build_examples(
+        Path(resolved["data_path"]),
+        tokenizer,
+        layout,
+        tap_config,
+        max_context_tokens=int(resolved["context_tokens"]),
+        **cache_settings,
+    )
     return LoadedRun(
         model, tokenizer, examples, layout, tap_config, checkpoint,
         max_word_tokens=int(resolved["max_target_tokens"]),
         bfloat16=resolved.get("dtype", "bfloat16") == "bfloat16",
+        hash_dir=hash_dir if hash_dir.is_dir() else None,
     )
 
 
@@ -519,7 +716,7 @@ def main(argv: list[str] | None = None) -> int:
         loaded.model, loaded.tokenizer, loaded.examples, loaded.layout, loaded.tap_config,
         torch.device(args.device), args.words, args.seed,
         max_word_tokens=loaded.max_word_tokens, bfloat16=loaded.bfloat16,
-        unseen_only=args.unseen_only,
+        unseen_only=args.unseen_only, hash_dir=loaded.hash_dir,
     )
     report["checkpoint"] = str(loaded.checkpoint)
     gguf = args.gguf or next(iter(sorted((args.run / "gguf").glob("model-q*.gguf"))), None)

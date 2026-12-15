@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -431,3 +432,182 @@ def test_evaluation_feeds_letter_tokens_for_taps(loaded, monkeypatch):
             for value in row:
                 piece = tokenizer.processor.id_to_piece(int(value))
                 assert len(piece) == 1 and piece.isalpha() and piece.islower()
+
+
+def _reference_word_hashes(examples, words):
+    """#35's old per-word loop for exception targets, kept as the reference."""
+    from keyboard_model.evaluate import (
+        _WORD_HASH_CONTEXT,
+        _WORD_HASH_CONTEXT_LENGTH,
+        _WORD_HASH_TARGET,
+        _WORD_HASH_TARGET_LENGTH,
+        _range_hashes,
+    )
+
+    words = np.asarray(words, dtype=np.int64)
+    context_starts, context_lengths = examples.context_ranges(words)
+    target_starts, target_lengths, exceptions = examples.target_ranges(words)
+    context_hashes = _range_hashes(examples.tokens, context_starts, context_lengths)
+    target_hashes = _range_hashes(examples.tokens, target_starts, target_lengths)
+    target_lengths = target_lengths.copy()
+    empty = np.zeros(1, dtype=np.int64)
+    for position in np.flatnonzero(exceptions):
+        target = np.asarray(examples.target(int(words[position])), dtype=np.int64)
+        target_hashes[position] = _range_hashes(
+            target, empty, np.asarray([target.size], dtype=np.int64)
+        )[0]
+        target_lengths[position] = target.size
+    return (
+        context_hashes * _WORD_HASH_CONTEXT
+        ^ target_hashes * _WORD_HASH_TARGET
+        ^ context_lengths.astype(np.uint64) * _WORD_HASH_CONTEXT_LENGTH
+        ^ target_lengths.astype(np.uint64) * _WORD_HASH_TARGET_LENGTH
+    )
+
+
+def test_batched_exception_hashes_match_the_per_word_loop(loaded):
+    from keyboard_model.evaluate import _word_hashes
+
+    examples = loaded.examples
+    assert examples.exception_words.size > 0
+    words = np.arange(examples.word_count, dtype=np.int64)
+    assert (_word_hashes(examples, words) == _reference_word_hashes(examples, words)).all()
+
+
+def test_typo_prompts_send_at_most_max_taps(loaded, monkeypatch):
+    # #33: training and the app cap a word at max_taps taps; scoring must too.
+    from dataclasses import replace
+
+    examples = replace(loaded.examples, max_taps=3)
+    seen: list = []
+
+    def record(self, prompts, top=3):
+        seen.extend(prompts)
+        return [[] for _ in prompts]
+
+    monkeypatch.setattr(evaluate.WordSearch, "words", record)
+    evaluate_checkpoint(
+        loaded.model, loaded.tokenizer, examples, loaded.layout, loaded.tap_config,
+        torch.device("cpu"), words=40, batch=8,
+    )
+    counts = [len(prompt.tap_positions) for prompt in seen if prompt.tap_positions]
+    assert counts
+    assert max(counts) == 3
+
+
+def _scored(report):
+    return [item["target"] for item in report["examples"]["next_word"]]
+
+
+def test_a_big_pool_is_drawn_lazily_from_held_out_words(loaded, monkeypatch):
+    # #35: past FULL_SHUFFLE_LIMIT the pool is never listed whole.
+    monkeypatch.setattr(evaluate, "FULL_SHUFFLE_LIMIT", 0)
+    examples, tokenizer = loaded.examples, loaded.tokenizer
+    held_out = {
+        tokenizer.decode(examples.target(int(word)).tolist()).strip()
+        for word in examples.val_next_pool
+    }
+
+    def score(seed):
+        return evaluate_checkpoint(
+            loaded.model, tokenizer, examples, loaded.layout, loaded.tap_config,
+            torch.device("cpu"), words=12, seed=seed, batch=4, show=12,
+        )
+
+    first = score(0)
+    assert first["draw"] == "lazy"
+    assert first["words"] == 12
+    assert set(_scored(first)) <= held_out
+    assert _scored(score(0)) == _scored(first)
+    assert _scored(score(1)) != _scored(first)
+
+
+def test_a_small_pool_keeps_the_full_shuffle(loaded):
+    report = evaluate_checkpoint(
+        loaded.model, loaded.tokenizer, loaded.examples, loaded.layout, loaded.tap_config,
+        torch.device("cpu"), words=4, batch=4,
+    )
+    assert report["draw"] == "full-shuffle"
+
+
+def test_lazy_unseen_only_uses_saved_training_hashes(repeated, loaded, monkeypatch, tmp_path):
+    monkeypatch.setattr(evaluate, "FULL_SHUFFLE_LIMIT", 0)
+    examples = repeated
+    dropped_words, kept_words = _repeat_split(examples)
+    tokenizer = loaded.tokenizer
+    kept_targets = {tokenizer.decode(examples.target(word).tolist()).strip() for word in kept_words}
+
+    def score():
+        return evaluate_checkpoint(
+            loaded.model, tokenizer, examples, loaded.layout, loaded.tap_config,
+            torch.device("cpu"), words=1000, batch=4, show=1000, unseen_only=True,
+            hash_dir=tmp_path,
+        )
+
+    report = score()
+    assert report["draw"] == "lazy"
+    # The lazy path checks every drawn word; with words=1000 that is all of them.
+    assert report["dropped"]["next_word"] == len(dropped_words)
+    assert report["dropped"]["typed"] is None
+    assert report["drawn"] == examples.val_next_pool.size
+    assert set(_scored(report)) == kept_targets
+
+    saved = list(tmp_path.glob("training-hashes-c8-v*.npy"))
+    assert len(saved) == 1
+    assert not list(tmp_path.glob("*.tmp-*"))
+    stamp = saved[0].stat().st_mtime_ns
+    assert _scored(score()) == _scored(report)
+    assert saved[0].stat().st_mtime_ns == stamp
+
+
+def test_training_hashes_are_every_training_word_sorted(repeated, tmp_path):
+    from keyboard_model.evaluate import _word_hashes, training_hashes
+
+    trained = np.flatnonzero(~repeated.is_val)
+    expected = np.sort(_word_hashes(repeated, trained))
+    assert (training_hashes(repeated) == expected).all()
+    assert (np.asarray(training_hashes(repeated, tmp_path)) == expected).all()
+
+
+def test_the_lazy_draw_stops_early_and_never_scores_nothing(repeated, loaded, monkeypatch):
+    # Review of #36: when --unseen-only drops nearly every drawn word, the lazy
+    # draw must stop after a bounded number of draws, not walk the whole pool,
+    # and finding nothing is an error, as on the full shuffle.
+    monkeypatch.setattr(evaluate, "FULL_SHUFFLE_LIMIT", 0)
+    monkeypatch.setattr(evaluate, "_DRAW_BLOCK", 1)
+    monkeypatch.setattr(evaluate, "_DRAW_LIMIT_PER_WORD", 2)
+    examples = repeated
+    report = evaluate_checkpoint(
+        loaded.model, loaded.tokenizer, examples, loaded.layout, loaded.tap_config,
+        torch.device("cpu"), words=1, batch=4,
+    )
+    assert report["drawn"] <= 2
+
+    every_word = np.sort(evaluate._word_hashes(examples, np.arange(examples.word_count)))
+    monkeypatch.setattr(evaluate, "training_hashes", lambda *args, **kwargs: every_word)
+    with pytest.raises(ValueError, match="no held-out words"):
+        evaluate_checkpoint(
+            loaded.model, loaded.tokenizer, examples, loaded.layout, loaded.tap_config,
+            torch.device("cpu"), words=1, batch=4, unseen_only=True,
+        )
+
+
+def test_hash_building_clears_dead_writers_and_checks_free_space(repeated, tmp_path, monkeypatch):
+    from keyboard_model.evaluate import training_hashes
+
+    name = f"training-hashes-c{repeated.max_context_tokens}-v{evaluate.TRAINING_HASHES_VERSION}.npy"
+    dead = tmp_path / f"{name}.tmp-999999999"
+    alive = tmp_path / f"{name}.tmp-{os.getppid()}"
+    dead.write_bytes(b"x")
+    alive.write_bytes(b"x")
+    training_hashes(repeated, tmp_path)
+    assert not dead.exists()
+    assert alive.exists()  # its writer is still running
+    alive.unlink()
+    (tmp_path / name).unlink()
+
+    full = SimpleNamespace(free=0)
+    monkeypatch.setattr(evaluate.shutil, "disk_usage", lambda path: full)
+    with pytest.raises(OSError, match="GB free"):
+        training_hashes(repeated, tmp_path)
+    assert not list(tmp_path.glob(f"{name}*"))
