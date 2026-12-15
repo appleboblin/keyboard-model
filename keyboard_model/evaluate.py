@@ -38,6 +38,7 @@ import argparse
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -339,6 +340,10 @@ TRAINING_HASHES_VERSION = 1
 _TRAINING_HASH_BLOCK = 4_000_000
 # Held-out candidates drawn and checked at once on the lazy path.
 _DRAW_BLOCK = 4096
+# The lazy path stops drawing after this many candidates per word asked for,
+# so a pool that --unseen-only or the plain-word check almost empties is not
+# scanned whole; it then scores the words it found.
+_DRAW_LIMIT_PER_WORD = 100
 
 
 def training_hashes(
@@ -360,15 +365,26 @@ def training_hashes(
         return np.load(directory / name, mmap_mode="r")
     count = int(examples.training_word_count)
     temporary = None
-    if directory is None:
-        out = np.empty(count, dtype=np.uint64)
-    else:
+    if directory is not None:
+        _remove_dead_temporaries(directory, name)
+        needed = count * np.dtype(np.uint64).itemsize + (64 << 20)
+        free = shutil.disk_usage(directory).free
+        if free < needed:
+            # A memory-mapped write past a full disk is a SIGBUS that no
+            # cleanup can catch, so check first.
+            raise OSError(
+                f"training-word hashes need {needed / 1e9:.1f} GB in {directory}, "
+                f"{free / 1e9:.1f} GB free"
+            )
         temporary = directory / f"{name}.tmp-{os.getpid()}"
-        out = np.lib.format.open_memmap(
-            temporary, mode="w+", dtype=np.uint64, shape=(count,)
-        )
     started = time.monotonic()
     try:
+        if temporary is None:
+            out = np.empty(count, dtype=np.uint64)
+        else:
+            out = np.lib.format.open_memmap(
+                temporary, mode="w+", dtype=np.uint64, shape=(count,)
+            )
         position = 0
         for start in range(0, int(examples.word_count), _TRAINING_HASH_BLOCK):
             is_val = np.asarray(examples.is_val[start : start + _TRAINING_HASH_BLOCK])
@@ -391,10 +407,25 @@ def training_hashes(
     return np.load(directory / name, mmap_mode="r")
 
 
-def _lazy_order(size: int, rng: random.Random):
-    """Pool positions in random order, without listing the pool."""
+def _remove_dead_temporaries(directory: Path, name: str) -> None:
+    """Delete half-written hash files whose writer is gone (killed, or out of
+    memory), so they don't pile up at 7.6 GB each on a full build."""
+    for path in directory.glob(f"{name}.tmp-*"):
+        match = re.fullmatch(re.escape(name) + r"\.tmp-(\d+)", path.name)
+        if match is None:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+        except ProcessLookupError:
+            path.unlink(missing_ok=True)
+        except PermissionError:
+            pass  # another user's live process
+
+
+def _lazy_order(size: int, rng: random.Random, limit: int):
+    """Up to ``limit`` pool positions in random order, without listing the pool."""
     drawn: set[int] = set()
-    while len(drawn) < size:
+    while len(drawn) < min(size, limit):
         position = rng.randrange(size)
         if position not in drawn:
             drawn.add(position)
@@ -461,7 +492,9 @@ def evaluate_checkpoint(
         dropped = {"next_word": 0, "typed": None}
         drawn = 0
         seen = training_hashes(examples, hash_dir) if unseen_only else None
-        order = _lazy_order(int(next_pool.size), rng)
+        order = _lazy_order(
+            int(next_pool.size), rng, limit=max(_DRAW_BLOCK, words * _DRAW_LIMIT_PER_WORD)
+        )
         while len(chosen) < words:
             positions = [position for _, position in zip(range(_DRAW_BLOCK), order)]
             if not positions:
@@ -482,6 +515,11 @@ def evaluate_checkpoint(
                     chosen.append((word, text))
                 if len(chosen) >= words:
                     break
+        if not chosen:
+            raise ValueError(
+                f"the run has no held-out words to score: none of {drawn:,} drawn "
+                f"was a plain word{' never trained on' if unseen_only else ''}"
+            )
     search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
     targets = [text for _, text in chosen]
 

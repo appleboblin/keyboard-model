@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -566,3 +567,47 @@ def test_training_hashes_are_every_training_word_sorted(repeated, tmp_path):
     expected = np.sort(_word_hashes(repeated, trained))
     assert (training_hashes(repeated) == expected).all()
     assert (np.asarray(training_hashes(repeated, tmp_path)) == expected).all()
+
+
+def test_the_lazy_draw_stops_early_and_never_scores_nothing(repeated, loaded, monkeypatch):
+    # Review of #36: when --unseen-only drops nearly every drawn word, the lazy
+    # draw must stop after a bounded number of draws, not walk the whole pool,
+    # and finding nothing is an error, as on the full shuffle.
+    monkeypatch.setattr(evaluate, "FULL_SHUFFLE_LIMIT", 0)
+    monkeypatch.setattr(evaluate, "_DRAW_BLOCK", 1)
+    monkeypatch.setattr(evaluate, "_DRAW_LIMIT_PER_WORD", 2)
+    examples = repeated
+    report = evaluate_checkpoint(
+        loaded.model, loaded.tokenizer, examples, loaded.layout, loaded.tap_config,
+        torch.device("cpu"), words=1, batch=4,
+    )
+    assert report["drawn"] <= 2
+
+    every_word = np.sort(evaluate._word_hashes(examples, np.arange(examples.word_count)))
+    monkeypatch.setattr(evaluate, "training_hashes", lambda *args, **kwargs: every_word)
+    with pytest.raises(ValueError, match="no held-out words"):
+        evaluate_checkpoint(
+            loaded.model, loaded.tokenizer, examples, loaded.layout, loaded.tap_config,
+            torch.device("cpu"), words=1, batch=4, unseen_only=True,
+        )
+
+
+def test_hash_building_clears_dead_writers_and_checks_free_space(repeated, tmp_path, monkeypatch):
+    from keyboard_model.evaluate import training_hashes
+
+    name = f"training-hashes-c{repeated.max_context_tokens}-v{evaluate.TRAINING_HASHES_VERSION}.npy"
+    dead = tmp_path / f"{name}.tmp-999999999"
+    alive = tmp_path / f"{name}.tmp-{os.getppid()}"
+    dead.write_bytes(b"x")
+    alive.write_bytes(b"x")
+    training_hashes(repeated, tmp_path)
+    assert not dead.exists()
+    assert alive.exists()  # its writer is still running
+    alive.unlink()
+    (tmp_path / name).unlink()
+
+    full = SimpleNamespace(free=0)
+    monkeypatch.setattr(evaluate.shutil, "disk_usage", lambda path: full)
+    with pytest.raises(OSError, match="GB free"):
+        training_hashes(repeated, tmp_path)
+    assert not list(tmp_path.glob(f"{name}*"))
