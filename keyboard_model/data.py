@@ -246,7 +246,10 @@ class Examples:
         return np.flatnonzero(~self.is_val).astype(np.int32)
 
     def _exception_range(self, word: int) -> tuple[int, int] | None:
-        position = int(np.searchsorted(self.exception_words, word))
+        # The key must have the array's dtype: a mismatched key makes NumPy
+        # convert the whole array on every call, 28 ms on a full build (#30).
+        key = np.asarray(word, dtype=self.exception_words.dtype)
+        position = int(np.searchsorted(self.exception_words, key))
         if position >= self.exception_words.size:
             return None
         if int(self.exception_words[position]) != word:
@@ -290,7 +293,9 @@ class Examples:
         words = np.asarray(words, dtype=np.int64)
         starts = self.word_starts[words].astype(np.int64)
         lengths = self.target_lengths[words].astype(np.int64)
-        positions = np.searchsorted(self.exception_words, words)
+        positions = np.searchsorted(
+            self.exception_words, words.astype(self.exception_words.dtype)
+        )
         exceptions = np.zeros(words.size, dtype=bool)
         inside = positions < self.exception_words.size
         exceptions[inside] = self.exception_words[positions[inside]] == words[inside]

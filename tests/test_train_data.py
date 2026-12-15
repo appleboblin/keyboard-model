@@ -607,6 +607,31 @@ def test_no_room_for_the_cache_warns_instead_of_failing(
     assert messages and messages[0].startswith("not caching examples at")
 
 
+class _SameDtypeKeys(np.ndarray):
+    """An array that fails a search whose keys have another dtype: NumPy then
+    converts the whole array on every call, 28 ms on a full build (#30)."""
+
+    def __array_function__(self, func, types, args, kwargs):
+        if func is np.searchsorted:
+            keys = np.asarray(args[1] if len(args) > 1 else kwargs["v"])
+            assert keys.dtype == self.dtype, f"searchsorted with {keys.dtype} keys on {self.dtype}"
+        return super().__array_function__(func, types, args, kwargs)
+
+
+def test_exception_lookups_search_with_the_arrays_dtype(examples, built):
+    _, tokenizer = built
+    strict = replace(
+        examples, exception_words=examples.exception_words.view(_SameDtypeKeys)
+    )
+    assert strict.exception_words.size > 0
+    exception = int(strict.exception_words[0])
+    words = [exception, np.int64(exception), np.int32(exception)]
+    words += [int(word) for word in np.flatnonzero(examples.typed_counts > 0)[:50]]
+    for word in words:
+        assert strict.target(word).tolist() == examples.target(int(word)).tolist()
+    picked = np.asarray([int(word) for word in words], dtype=np.int64)
+    assert strict.target_ranges(picked)[2].any()
+
 def _piece(tokenizer, token_id):
     return tokenizer.processor.id_to_piece(int(token_id))
 
