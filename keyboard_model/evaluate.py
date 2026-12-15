@@ -42,7 +42,7 @@ from .data import (
     IGNORE_INDEX,
     TokenizerInfo,
     TrainingExample,
-    blend_taps,
+    blend_tap_tokens,
     load_or_build_examples,
     load_tokenizer,
 )
@@ -357,9 +357,8 @@ def evaluate_checkpoint(
         taps = simulate_word(text, layout, tap_config.level(level_name), stream).taps
         if half:
             taps = taps[: max(1, len(taps) // 2)]
-        return blend_taps(taps, layout, tap_config.blend_k, tap_config.blend_temperature)
+        return blend_tap_tokens(taps, layout, tap_config, tokenizer)
 
-    letter_ids = np.asarray(tokenizer.letter_token_ids, dtype=np.int64)
     report: dict[str, Any] = {
         "words": len(chosen),
         "seed": seed,
@@ -382,7 +381,7 @@ def evaluate_checkpoint(
         prompts = []
         for word, text in chosen:
             rows, weights = tapped(text, level.name, False, stream)
-            prompts.append(make_prompt(tokenizer, examples.context(word), letter_ids[rows], weights))
+            prompts.append(make_prompt(tokenizer, examples.context(word), rows, weights))
         guesses = run(prompts)
         report["typo"][level.name] = _rates(guesses, targets)
         examples_out[f"typo_{level.name}"] = [
@@ -394,7 +393,7 @@ def evaluate_checkpoint(
     prompts = []
     for word, text in chosen:
         rows, weights = tapped(text, clean, True, stream)
-        prompts.append(make_prompt(tokenizer, examples.context(word), letter_ids[rows], weights))
+        prompts.append(make_prompt(tokenizer, examples.context(word), rows, weights))
     guesses = run(prompts)
     report["completion_half"] = _rates(guesses, targets)
     report["completion_half"]["level"] = clean

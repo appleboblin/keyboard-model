@@ -407,3 +407,27 @@ def test_the_report_has_every_measure_as_a_rate(loaded):
         assert measure["words"] == report["words"] > 0
         assert 0.0 <= measure["top1"] <= measure["top3"] <= 1.0
     assert np.isfinite(report["next_word"]["top3"])
+
+
+def test_evaluation_feeds_letter_tokens_for_taps(loaded, monkeypatch):
+    # #31: the typo and half-word prompts must carry letter token ids, as
+    # training and prediction do, never blend_taps' letter indices 0-25.
+    tokenizer = loaded.tokenizer
+    seen: list = []
+
+    def record(self, prompts, top=3):
+        seen.extend(prompts)
+        return [[] for _ in prompts]
+
+    monkeypatch.setattr(evaluate.WordSearch, "words", record)
+    evaluate_checkpoint(
+        loaded.model, tokenizer, loaded.examples, loaded.layout, loaded.tap_config,
+        torch.device("cpu"), words=12, batch=4,
+    )
+    tapped = [prompt for prompt in seen if prompt.tap_ids]
+    assert tapped
+    for prompt in tapped:
+        for row in prompt.tap_ids:
+            for value in row:
+                piece = tokenizer.processor.id_to_piece(int(value))
+                assert len(piece) == 1 and piece.isalpha() and piece.islower()

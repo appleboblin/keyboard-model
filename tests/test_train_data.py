@@ -631,3 +631,57 @@ def test_exception_lookups_search_with_the_arrays_dtype(examples, built):
         assert strict.target(word).tolist() == examples.target(int(word)).tolist()
     picked = np.asarray([int(word) for word in words], dtype=np.int64)
     assert strict.target_ranges(picked)[2].any()
+
+def _piece(tokenizer, token_id):
+    return tokenizer.processor.id_to_piece(int(token_id))
+
+
+def test_typed_examples_embed_letter_tokens_not_letter_indices(examples, built):
+    # #31: training fed blend_taps' letter indices 0-25 to the model as token
+    # ids, while evaluation and prediction mapped them to the letter tokens.
+    # Expected letters come from the tokens' own pieces, not from
+    # letter_token_ids, so a wrong order there fails too.  The fixture holds
+    # out no words, so this covers training examples, fixed and per epoch.
+    _, tokenizer = built
+    first_letter_hits = 0
+    words = 0
+    for word in np.flatnonzero(examples.typed_counts > 0)[:200]:
+        word = int(word)
+        prefix = min(3, int(examples.typed_counts[word]))
+        for epoch in (None, 0):
+            example = examples.example(tokenizer, word, prefix, epoch=epoch)
+            for row in example.tap_ids:
+                assert all(_piece(tokenizer, value) in string.ascii_lowercase for value in row)
+        text = tokenizer.decode(examples.target(word).tolist()).strip().lower()
+        example = examples.example(tokenizer, word, prefix)
+        if example.tap_ids and text[:1] in string.ascii_lowercase:
+            words += 1
+            first_letter_hits += _piece(tokenizer, example.tap_ids[0][0]) == text[0]
+    # Most first taps land on the word's first letter; a typo may move a few.
+    assert words >= 20
+    assert first_letter_hits / words > 0.6
+
+
+def test_a_tap_on_a_key_centre_feeds_that_letters_piece(built):
+    from keyboard_model.data import blend_tap_tokens
+    from keyboard_model.predict import _build_batch
+    from keyboard_model.taps import Tap, WordTaps
+
+    _, tokenizer = built
+    layout = load_layout(LAYOUT)
+    config = load_tap_config(TAPS)
+    keys = sorted(layout.keys, key=lambda key: key.label)
+    taps = tuple(Tap(key.x, key.y, key.label) for key in keys)
+    letters = "".join(key.label for key in keys)
+    assert letters == string.ascii_lowercase
+
+    ids, _weights = blend_tap_tokens(taps, layout, config, tokenizer)
+    assert "".join(_piece(tokenizer, row[0]) for row in ids) == letters
+
+    word = WordTaps(
+        target=letters, level="clean", taps=taps, errors=(),
+        letter_offsets=tuple(range(len(taps) + 1)),
+    )
+    batch = _build_batch(tokenizer, "my new", word, config, layout)
+    nearest = batch["tap_ids"][0, :, 0].tolist()
+    assert "".join(_piece(tokenizer, value) for value in nearest) == letters
