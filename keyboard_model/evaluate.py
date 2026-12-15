@@ -24,7 +24,8 @@ shuffled whole, as it always was.  A bigger one (a full build holds out about
 50M) is drawn from lazily, and ``--unseen-only`` then checks only the drawn
 words against the training-word hashes, which the first such run saves next to
 the build's examples cache (#35).  ``draw`` in the report says which, and on
-the lazy path ``dropped`` counts drawn words only (the typed count is null).
+the lazy path ``dropped`` counts drawn words only (the typed count is null);
+``drawn`` is how many next words that count is out of.
 Typed prompts carry at most ``max_taps`` taps, as training and the app do.
 
     python -m keyboard_model.evaluate --run runs/smoke --words 1000
@@ -438,6 +439,7 @@ def evaluate_checkpoint(
         draw = "full-shuffle"
         dropped: dict[str, int | None] = {"next_word": 0, "typed": 0}
         pool_array = np.asarray(next_pool)
+        drawn = int(pool_array.size)
         if unseen_only:
             pool_array, _typed_pool, dropped = unseen_pools(examples)
             if pool_array.size == 0:
@@ -457,6 +459,7 @@ def evaluate_checkpoint(
         # pool's count is not known here.
         draw = "lazy"
         dropped = {"next_word": 0, "typed": None}
+        drawn = 0
         seen = training_hashes(examples, hash_dir) if unseen_only else None
         order = _lazy_order(int(next_pool.size), rng)
         while len(chosen) < words:
@@ -464,6 +467,7 @@ def evaluate_checkpoint(
             if not positions:
                 break
             block = np.asarray(next_pool[np.asarray(positions, dtype=np.int64)], dtype=np.int64)
+            drawn += block.size
             if seen is not None:
                 hashes = _word_hashes(examples, block)
                 found = np.searchsorted(seen, hashes)
@@ -503,6 +507,9 @@ def evaluate_checkpoint(
         "seed": seed,
         "unseen_only": unseen_only,
         "draw": draw,
+        # Held-out next words the dropped count is out of: the whole pool on
+        # the full shuffle, the drawn blocks on the lazy path.
+        "drawn": drawn,
         "dropped": dropped,
     }
     examples_out: dict[str, list[dict[str, Any]]] = {}

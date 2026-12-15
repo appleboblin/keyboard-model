@@ -548,6 +548,7 @@ def test_lazy_unseen_only_uses_saved_training_hashes(repeated, loaded, monkeypat
     # The lazy path checks every drawn word; with words=1000 that is all of them.
     assert report["dropped"]["next_word"] == len(dropped_words)
     assert report["dropped"]["typed"] is None
+    assert report["drawn"] == examples.val_next_pool.size
     assert set(_scored(report)) == kept_targets
 
     saved = list(tmp_path.glob("training-hashes-c8-v*.npy"))
