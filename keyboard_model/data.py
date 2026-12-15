@@ -316,27 +316,25 @@ class Examples:
         simulation = simulate_word(
             text, self.layout, choose_level(self.tap_config.levels, rng), rng
         )
-        return self._blend(simulation, prefix)
+        return self._blend(tokenizer, simulation, prefix)
 
     def _blend(
-        self, simulation: WordTaps, prefix: int
+        self, tokenizer: TokenizerInfo, simulation: WordTaps, prefix: int
     ) -> tuple[np.ndarray, np.ndarray]:
         if prefix < 0:
             raise ValueError("a typed prefix must not be negative")
         letters = len(simulation.letter_offsets) - 1
         typed = min(int(prefix), letters)
         stop = min(simulation.letter_offsets[typed], self.max_taps)
-        return blend_taps(
-            simulation.taps[:stop],
-            self.layout,
-            self.tap_config.blend_k,
-            self.tap_config.blend_temperature,
+        return blend_tap_tokens(
+            simulation.taps[:stop], self.layout, self.tap_config, tokenizer
         )
 
     def taps(
         self, tokenizer: TokenizerInfo, word: int, prefix: int
     ) -> tuple[np.ndarray, np.ndarray]:
-        """The taps for a word with the seed held-out and evaluation use."""
+        """The taps for a word with the seed held-out and evaluation use, as
+        letter token ids and their weights."""
         return self._taps(tokenizer, word, prefix, epoch=None)
 
     def example(
@@ -479,6 +477,26 @@ def blend_taps(
     )
     weights /= weights.sum(axis=1, keepdims=True)
     return nearest.astype(np.int64), weights.astype(np.float32)
+
+
+def blend_tap_tokens(
+    taps: Sequence[Any],
+    layout: Layout,
+    tap_config: TapConfig,
+    tokenizer: TokenizerInfo,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Blend taps into the letter token ids the model embeds, and their weights.
+
+    ``blend_taps`` gives letter indices 0-25; the model embeds token ids.
+    Training, evaluation and prediction all build their tap input here, so they
+    cannot disagree: #26 dropped this mapping from training only, and a full
+    run learned taps through the embeddings of token ids 0-25 (#31).
+    """
+    letters, weights = blend_taps(
+        taps, layout, tap_config.blend_k, tap_config.blend_temperature
+    )
+    letter_ids = np.asarray(tokenizer.letter_token_ids, dtype=np.int64)
+    return letter_ids[letters], weights
 
 
 def _read_documents(data_dir: Path) -> Iterator[tuple[int, dict[str, Any], str]]:

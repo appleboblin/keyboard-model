@@ -605,3 +605,43 @@ def test_no_room_for_the_cache_warns_instead_of_failing(
         examples, tmp_path / "examples" / "key", "key", log=messages.append
     )
     assert messages and messages[0].startswith("not caching examples at")
+
+
+def test_typed_examples_embed_letter_tokens_not_letter_indices(examples, built):
+    # #31: training fed blend_taps' letter indices 0-25 to the model as token
+    # ids, while evaluation and prediction mapped them to the letter tokens.
+    _, tokenizer = built
+    letter_ids = set(tokenizer.letter_token_ids)
+    first_letter_hits = 0
+    words = 0
+    for word in np.flatnonzero(examples.typed_counts > 0)[:200]:
+        word = int(word)
+        prefix = min(3, int(examples.typed_counts[word]))
+        for epoch in (None, 0):
+            example = examples.example(tokenizer, word, prefix, epoch=epoch)
+            for row in example.tap_ids:
+                assert set(row) <= letter_ids
+        text = tokenizer.decode(examples.target(word).tolist()).strip().lower()
+        example = examples.example(tokenizer, word, prefix)
+        if example.tap_ids and text[:1] in string.ascii_lowercase:
+            words += 1
+            nearest = example.tap_ids[0][0]
+            first_letter_hits += nearest == tokenizer.letter_ids()[text[0]]
+    # Most first taps land on the word's first letter; a typo may move a few.
+    assert words >= 20
+    assert first_letter_hits / words > 0.6
+
+
+def test_prediction_and_training_build_the_same_tap_input(examples, built):
+    from keyboard_model.data import blend_tap_tokens
+    from keyboard_model.predict import _build_batch
+
+    _, tokenizer = built
+    layout = load_layout(LAYOUT)
+    config = load_tap_config(TAPS)
+    taps = simulate_word("keyboard", layout, config.level("normal"), random.Random(5))
+    batch = _build_batch(tokenizer, "my new", taps, config, layout)
+    ids, weights = blend_tap_tokens(taps.taps, layout, config, tokenizer)
+    assert batch["tap_ids"][0].tolist() == ids.tolist()
+    assert np.allclose(batch["tap_weights"][0].numpy(), weights)
+    assert set(ids.ravel().tolist()) <= set(tokenizer.letter_token_ids)

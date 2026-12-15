@@ -15,10 +15,9 @@ import random
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 
-from .data import TokenizerInfo, blend_taps, load_tokenizer
+from .data import TokenizerInfo, blend_tap_tokens, load_tokenizer
 from .model import KeyboardModel, ModelConfig
 from .taps import (
     Layout,
@@ -98,13 +97,10 @@ def _build_batch(
             raise ValueError("tap input needs the tap config and layout")
         tap_list = taps.taps[:max_taps] if max_taps is not None else taps.taps
         start = len(input_ids)
-        letters, weights = blend_taps(
-            tap_list, layout, tap_config.blend_k, tap_config.blend_temperature
-        )
-        letter_ids = np.asarray(tokenizer.letter_token_ids, dtype=np.int64)
+        letters, weights = blend_tap_tokens(tap_list, layout, tap_config, tokenizer)
         for index, (row, row_weights) in enumerate(zip(letters, weights)):
             tap_positions.append(start + index)
-            tap_ids.append([int(value) for value in letter_ids[row]])
+            tap_ids.append([int(value) for value in row])
             tap_weights.append([float(value) for value in row_weights])
         input_ids.extend([0] * len(letters))
     input_ids.append(tokenizer.typed_end_id)
