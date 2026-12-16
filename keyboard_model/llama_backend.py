@@ -1,0 +1,256 @@
+"""Run a GGUF file through llama.cpp with taps fed as blended letter embeddings.
+
+This is how the phone will run the model, so scoring through it checks the
+exported file rather than the PyTorch weights (appleboblin/keyboard-model#38).
+Text goes in as token ids.  Each tap goes in as an input embedding: the
+weighted sum of its nearest letters' rows from the letter file the export
+writes next to the GGUF (``letter-embeddings.f32``), because llama.cpp has no
+supported way to read rows out of a model's embedding table.
+
+``keyboard_model/llama_taps.c`` is a thin C layer over ``libllama`` and is
+compiled on first use, inside ``nix develop`` (which provides gcc and the
+llama.cpp headers through ``LLAMA_CPP_SRC``).
+"""
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any, Hashable, Sequence
+
+import numpy as np
+import torch
+
+from .data import TokenizerInfo
+from .evaluate import Prompt, WordSearch
+
+LETTERS_NAME = "letter-embeddings.f32"
+LETTERS_INFO_NAME = "letter-embeddings.json"
+_SOURCE = Path(__file__).with_name("llama_taps.c")
+
+
+def write_letter_embeddings(state: dict[str, torch.Tensor], letter_token_ids: Sequence[int], directory: Path) -> Path:
+    """Write the input-embedding rows of the 26 letter pieces, a to z, as
+    little-endian float32, with a small JSON file saying what they are."""
+    table = state["model.embed_tokens.weight"].detach().float().cpu().numpy()
+    ids = [int(value) for value in letter_token_ids]
+    rows = np.ascontiguousarray(table[ids], dtype="<f4")
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / LETTERS_NAME
+    path.write_bytes(rows.tobytes())
+    info = {
+        "schema": 1,
+        "letters": "abcdefghijklmnopqrstuvwxyz",
+        "token_ids": ids,
+        "rows": int(rows.shape[0]),
+        "n_embd": int(rows.shape[1]),
+        "dtype": "float32",
+        "byte_order": "little",
+        "sha256": hashlib.sha256(rows.tobytes()).hexdigest(),
+        "note": (
+            "Row i is the input embedding of the bare piece for letters[i]. "
+            "A tap is the weighted sum of its nearest letters' rows, fed to "
+            "llama.cpp through llama_batch.embd."
+        ),
+    }
+    (directory / LETTERS_INFO_NAME).write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def load_letter_embeddings(directory: Path) -> dict[int, np.ndarray]:
+    """Token id -> embedding row, from the files ``write_letter_embeddings`` wrote."""
+    info = json.loads((directory / LETTERS_INFO_NAME).read_text(encoding="utf-8"))
+    raw = (directory / LETTERS_NAME).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != info["sha256"]:
+        raise ValueError(f"{directory / LETTERS_NAME} does not match its checksum")
+    rows = np.frombuffer(raw, dtype="<f4").reshape(info["rows"], info["n_embd"])
+    return {int(token): rows[i] for i, token in enumerate(info["token_ids"])}
+
+
+def _library_dir() -> Path:
+    tool = shutil.which("llama-cli") or shutil.which("llama-bench")
+    if tool is None:
+        raise RuntimeError("llama.cpp is not on PATH; run inside `nix develop`")
+    return Path(tool).resolve().parent.parent / "lib"
+
+
+def build_library(cache_dir: Path | None = None) -> Path:
+    """Compile llama_taps.c against the llama.cpp on PATH, once per version."""
+    source_tree = os.environ.get("LLAMA_CPP_SRC")
+    if not source_tree:
+        raise RuntimeError("LLAMA_CPP_SRC is not set; run inside `nix develop`")
+    lib_dir = _library_dir()
+    key = hashlib.sha256(
+        _SOURCE.read_bytes() + str(lib_dir).encode() + source_tree.encode()
+    ).hexdigest()[:16]
+    cache_dir = cache_dir or Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "keyboard-model"
+    target = cache_dir / f"llama_taps-{key}.so"
+    if target.is_file():
+        return target
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    compiler = shutil.which("cc") or shutil.which("gcc")
+    if compiler is None:
+        raise RuntimeError("no C compiler on PATH; run inside `nix develop`")
+    with tempfile.TemporaryDirectory(dir=cache_dir) as scratch:
+        built = Path(scratch) / target.name
+        subprocess.run(
+            [
+                compiler, "-O2", "-shared", "-fPIC", str(_SOURCE), "-o", str(built),
+                f"-I{source_tree}/include", f"-I{source_tree}/ggml/include",
+                f"-L{lib_dir}", "-lllama", f"-Wl,-rpath,{lib_dir}",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        os.replace(built, target)
+    return target
+
+
+class LlamaRunner:
+    """One llama.cpp sequence that keeps what it was last fed, so a request
+    sharing a prefix with the previous one only feeds the rest.
+
+    A request is a list of items: an ``int`` is a token id, and a float32
+    array is an input embedding.  Embeddings are matched by their bytes, so
+    a different letter table can never reuse a cached position.
+    """
+
+    def __init__(self, gguf: Path, n_ctx: int = 256, threads: int | None = None) -> None:
+        lib = ctypes.CDLL(str(build_library()))
+        lib.kb_open.restype = ctypes.c_void_p
+        lib.kb_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+        for name in ("kb_n_embd", "kb_n_vocab"):
+            getattr(lib, name).argtypes = [ctypes.c_void_p]
+            getattr(lib, name).restype = ctypes.c_int
+        lib.kb_truncate.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.kb_truncate.restype = ctypes.c_int
+        lib.kb_decode_tokens.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.kb_decode_tokens.restype = ctypes.c_int
+        lib.kb_decode_embeds.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ]
+        lib.kb_decode_embeds.restype = ctypes.c_int
+        lib.kb_last_logits.argtypes = [ctypes.c_void_p]
+        lib.kb_last_logits.restype = ctypes.POINTER(ctypes.c_float)
+        lib.kb_close.argtypes = [ctypes.c_void_p]
+        self._lib = lib
+        threads = threads or min(8, os.cpu_count() or 1)
+        handle = lib.kb_open(str(gguf).encode(), n_ctx, threads)
+        if not handle:
+            raise RuntimeError(f"llama.cpp could not load {gguf}")
+        self._handle = handle
+        self.n_ctx = n_ctx
+        self.n_embd = lib.kb_n_embd(handle)
+        self.n_vocab = lib.kb_n_vocab(handle)
+        self._fed: list[Hashable] = []
+        self.fed_positions = 0  # positions actually decoded, for tests and timing
+
+    def close(self) -> None:
+        if self._handle:
+            self._lib.kb_close(self._handle)
+            self._handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
+    @staticmethod
+    def _key(item: Any) -> Hashable:
+        return item if isinstance(item, int) else ("embed", np.asarray(item, dtype=np.float32).tobytes())
+
+    def logits(self, items: Sequence[Any]) -> np.ndarray:
+        """Next-piece logits after ``items``."""
+        if not items:
+            raise ValueError("nothing to feed")
+        if len(items) > self.n_ctx:
+            raise ValueError(f"{len(items)} positions do not fit a context of {self.n_ctx}")
+        keys = [self._key(item) for item in items]
+        common = 0
+        for old, new in zip(self._fed, keys):
+            if old != new:
+                break
+            common += 1
+        # The last position is always fed again: its logits are the answer.
+        common = min(common, len(items) - 1)
+        if self._lib.kb_truncate(self._handle, common) != 0:
+            raise RuntimeError("llama.cpp could not trim its cache")
+        self._fed = self._fed[:common]
+        position = common
+        while position < len(items):
+            is_token = isinstance(items[position], int)
+            end = position
+            while end < len(items) and isinstance(items[end], int) == is_token:
+                end += 1
+            last = end == len(items)
+            run = items[position:end]
+            if is_token:
+                ids = (ctypes.c_int * len(run))(*run)
+                status = self._lib.kb_decode_tokens(self._handle, ids, len(run), position, int(last))
+            else:
+                rows = np.ascontiguousarray(np.stack(run), dtype=np.float32)
+                if rows.shape[1] != self.n_embd:
+                    raise ValueError(f"tap rows are {rows.shape[1]} wide; the model takes {self.n_embd}")
+                pointer = rows.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+                status = self._lib.kb_decode_embeds(self._handle, pointer, len(run), position, int(last))
+            if status != 0:
+                # Whatever was cached is no longer known to match.
+                self._lib.kb_truncate(self._handle, 0)
+                self._fed = []
+                raise RuntimeError(f"llama_decode failed with status {status}")
+            self._fed.extend(keys[position:end])
+            self.fed_positions += end - position
+            position = end
+        pointer = self._lib.kb_last_logits(self._handle)
+        return np.ctypeslib.as_array(pointer, shape=(self.n_vocab,)).copy()
+
+
+class LlamaWordSearch(WordSearch):
+    """``WordSearch`` with every forward pass run by llama.cpp on a GGUF file.
+
+    The beam search, the masks and the scoring are the PyTorch search's own,
+    so the two backends differ only in the model they run.
+    """
+
+    def __init__(
+        self,
+        runner: LlamaRunner,
+        tokenizer: TokenizerInfo,
+        letters: dict[int, np.ndarray],
+        beam: int = 4,
+        max_word_tokens: int = 12,
+    ) -> None:
+        self.runner = runner
+        self.letters = letters
+        self._init_search(tokenizer, runner.n_vocab, torch.device("cpu"), beam, max_word_tokens, bfloat16=False)
+
+    def _tap_item(self, ids: Sequence[int], weights: Sequence[float]) -> np.ndarray:
+        row = np.zeros(self.runner.n_embd, dtype=np.float32)
+        for token_id, weight in zip(ids, weights):
+            if weight:
+                row += np.float32(weight) * self.letters[int(token_id)]
+        return row
+
+    def _items(self, prompt: Prompt, word: Sequence[int]) -> list[Any]:
+        items: list[Any] = [int(value) for value in prompt.input_ids]
+        if prompt.tap_positions:
+            for position, ids, weights in zip(prompt.tap_positions, prompt.tap_ids, prompt.tap_weights):
+                items[position] = self._tap_item(ids, weights)
+        items.extend(int(value) for value in word)
+        return items
+
+    def words(self, prompts: Sequence[Prompt], top: int = 3) -> list[list[str]]:
+        # One prompt at a time: the base search steps every prompt of a batch
+        # in turn, which would make the runner re-feed a whole prompt on
+        # almost every call instead of only the word's newest piece.
+        return [guesses for prompt in prompts for guesses in super().words([prompt], top)]
+
+    def _last_logprobs(self, prompts: Sequence[Prompt], words: Sequence[Sequence[int]]) -> torch.Tensor:
+        rows = [self.runner.logits(self._items(prompt, word)) for prompt, word in zip(prompts, words)]
+        return torch.from_numpy(np.stack(rows)).float().log_softmax(-1)
