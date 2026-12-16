@@ -21,8 +21,10 @@ from keyboard_model.llama_backend import (
     load_letter_embeddings,
 )
 from keyboard_model.manifest import sha256_file
-from keyboard_model.taps import Tap
+from keyboard_model.taps import Tap, blend, load_layout
 from test_train import trained  # noqa: F401
+
+ROOT = Path(__file__).resolve().parents[1]
 
 pytestmark = pytest.mark.skipif(
     not os.environ.get("LLAMA_CPP_SRC") or shutil.which("llama-quantize") is None,
@@ -55,8 +57,9 @@ def golden_file(exported, tmp_path_factory):
     return output, json.loads(output.read_text(encoding="utf-8"))
 
 
-def _prompt_from_case(case, loaded):
-    taps = [Tap(x=tap["x"], y=tap["y"], aim="") for tap in case["taps"]]
+def _prompt_from_case(case, loaded, max_taps=None):
+    stored = case["taps"][:max_taps] if max_taps is not None else case["taps"]
+    taps = [Tap(x=tap["x"], y=tap["y"], aim="") for tap in stored]
     if not taps:
         return make_prompt(loaded.tokenizer, case["context_ids"])
     ids, weights = blend_tap_tokens(
@@ -116,7 +119,7 @@ def test_the_golden_file_is_reproducible_and_stored_prompts_reproduce_the_answer
             assert runner.tokenize(case["context_text"]) == tokenizer.encode(
                 case["context_text"]
             )
-            prompt = _prompt_from_case(case, loaded)
+            prompt = _prompt_from_case(case, loaded, data["max_taps"])
             assert case["prompt_ids"] == list(prompt.input_ids)
             prompts.append(prompt)
 
@@ -128,10 +131,11 @@ def test_the_golden_file_is_reproducible_and_stored_prompts_reproduce_the_answer
                 for tap, row, weight_row in zip(case["taps"], ids, weights):
                     assert tap["letter_ids"] == [int(value) for value in row]
                     assert np.allclose(tap["weights"], weight_row, atol=1e-6)
-                start = len(case["prompt_ids"]) - len(case["taps"]) - 1
-                assert case["prompt_ids"][start : start + len(case["taps"])] == [
+                prompt_taps = case["taps"][: data["max_taps"]]
+                start = len(case["prompt_ids"]) - len(prompt_taps) - 1
+                assert case["prompt_ids"][start : start + len(prompt_taps)] == [
                     0
-                ] * len(case["taps"])
+                ] * len(prompt_taps)
             else:
                 assert case["prompt_ids"][-2:] == [
                     tokenizer.typed_start_id,
@@ -159,7 +163,7 @@ def test_the_golden_file_is_reproducible_and_stored_prompts_reproduce_the_answer
     ]
     assert len(long_context["context_ids"]) == data["max_context_tokens"]
     tap_cap = next(case for case in cases if case["kind"] == "edge_tap_cap")
-    assert len(tap_cap["taps"]) == data["max_taps"]
+    assert len(tap_cap["taps"]) > data["max_taps"]
     one_letter = next(case for case in cases if case["kind"] == "edge_one_letter")
     assert len(one_letter["target"]) == 1
     assert len(one_letter["taps"]) == 1
@@ -179,7 +183,9 @@ def test_a_wrong_letter_table_does_not_reproduce_the_reference_answers(
     }
     tapped = [case for case in data["cases"] if case["taps"]]
     assert tapped
-    prompts = [_prompt_from_case(case, loaded) for case in tapped]
+    prompts = [
+        _prompt_from_case(case, loaded, data["max_taps"]) for case in tapped
+    ]
     runner = LlamaRunner(gguf, n_ctx=256, threads=1)
     try:
         wrong_search = LlamaWordSearch(
@@ -206,6 +212,117 @@ def test_a_wrong_letter_table_does_not_reproduce_the_reference_answers(
             changed = True
             break
     assert changed
+
+
+def test_main_cases_use_the_real_context_ids(exported, golden_file):
+    _, data = golden_file
+    loaded = load_run(exported, device="cpu")
+    specs = golden._build_specs(
+        loaded.tokenizer,
+        loaded.examples,
+        loaded.layout,
+        loaded.tap_config,
+        data["seed"],
+        COUNTS,
+        include_edges=True,
+    )
+    cases = data["cases"]
+    assert len(specs) == len(cases)
+    checked = 0
+    for spec, case in zip(specs, cases):
+        if case["kind"].startswith("edge_"):
+            continue
+        assert case["kind"] == spec.kind
+        assert case["target"] == spec.target
+        expected = loaded.examples.context(spec.word)[-32:].tolist()
+        assert case["context_ids"] == expected
+        checked += 1
+    assert checked == COUNTS.total_words
+
+
+def test_layout_units_and_blend_reproduce_tap_weights(exported, golden_file):
+    _, data = golden_file
+    layout_info = data["layout"]
+    layout_path = ROOT / layout_info["path"]
+    assert layout_path.is_file()
+    assert layout_info["sha256"] == sha256_file(layout_path)
+    assert layout_info["name"] == "qwerty"
+    assert data["units"] == (
+        "key widths, origin at the top-left of the first letter row"
+    )
+    assert data["blend"] == {"k": 4, "temperature": 1.0}
+
+    layout = load_layout(layout_path)
+    loaded = load_run(exported, device="cpu")
+    letter_ids = loaded.tokenizer.letter_ids()
+    tapped = [case for case in data["cases"] if case["taps"]]
+    assert tapped
+    for case in tapped:
+        for tap in case["taps"]:
+            entries = blend(
+                tap["x"],
+                tap["y"],
+                layout,
+                k=data["blend"]["k"],
+                temperature=data["blend"]["temperature"],
+            )
+            assert tap["letter_ids"] == [
+                letter_ids[entry.letter] for entry in entries
+            ]
+            assert tap["weights"] == pytest.approx(
+                [entry.weight for entry in entries], abs=1e-6
+            )
+
+
+def test_the_file_describes_scores(exported, golden_file):
+    _, data = golden_file
+    score = data["score"].lower()
+    assert "natural-log" in score
+    assert "summed over the word's pieces and the end token" in score
+    assert "no length normalisation" in score
+    assert "best score" in score and "spelling" in score
+    assert "1e-3" in score
+
+
+def test_tap_cap_case_stores_all_taps_and_prompt_uses_the_cap(
+    exported, golden_file
+):
+    _, data = golden_file
+    case = next(
+        case for case in data["cases"] if case["kind"] == "edge_tap_cap"
+    )
+    max_taps = data["max_taps"]
+    assert len(case["taps"]) > max_taps
+    assert "cap" in case["note"].lower()
+
+    loaded = load_run(exported, device="cpu")
+
+    def prompt_for(taps):
+        if not taps:
+            return make_prompt(loaded.tokenizer, case["context_ids"])
+        ids, weights = blend_tap_tokens(
+            [Tap(x=tap["x"], y=tap["y"], aim="") for tap in taps],
+            loaded.layout,
+            loaded.tap_config,
+            loaded.tokenizer,
+        )
+        return make_prompt(loaded.tokenizer, case["context_ids"], ids, weights)
+
+    capped = prompt_for(case["taps"][:max_taps])
+    assert list(capped.input_ids) == case["prompt_ids"]
+    uncapped = prompt_for(case["taps"])
+    assert list(uncapped.input_ids) != case["prompt_ids"]
+    start = len(case["context_ids"]) + 2
+    assert case["prompt_ids"][start : start + max_taps] == [0] * max_taps
+    assert case["prompt_ids"][start + max_taps] == loaded.tokenizer.typed_end_id
+
+
+def test_the_file_records_plain_text_tokenize_settings(exported, golden_file):
+    _, data = golden_file
+    assert data["tokenize"] == {"add_special": False, "parse_special": False}
+    docstring = golden.__doc__ or ""
+    assert "literal special-token" in docstring.lower()
+    assert "<typed_start>" in docstring
 
 
 def test_a_tokenizer_mismatch_stops_generation(exported, monkeypatch):

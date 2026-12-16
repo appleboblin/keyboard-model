@@ -10,12 +10,25 @@ Python pipeline that scored the exported GGUF (appleboblin/keyboard-model#40):
 Each case stores the context text and its last at most 32 token ids, the taps
 as layout coordinates plus the blended letter token ids and weights, the full
 prompt, and the top three words with their beam log-scores from
-``LlamaWordSearch``.  The file also records the model's beam width and word
-piece cap, the GGUF's sha256 and the letter file's sha256.
+``LlamaWordSearch``.  Context text is decoded from up to four times the
+context window before the word (or from the document start), then tokenized
+again so the last 32 ids come from a real text stream.  The file also records
+the model's beam width and word piece cap, the blend settings and score
+definition, the tap layout, and the GGUF's, letter file's and layout file's
+sha256 values.
+
+The top-level ``score`` field defines the stored log-scores: natural-log
+probabilities summed over the word's pieces and the end token, with no length
+normalisation, keeping the best score per spelling.  The app port is held to
+a 1e-3 tolerance.
 
 Every case's context text is tokenized with both SentencePiece and llama.cpp's
-``llama_tokenize``; generation stops with an error if they disagree on any
-piece, so the app can use llama.cpp's tokenizer without SentencePiece.
+``llama_tokenize`` using ``add_special=false`` and ``parse_special=false``;
+generation stops with an error if they disagree on any piece, so the app can
+use llama.cpp's tokenizer without SentencePiece.  That parity claim holds for
+plain text without literal special-token strings such as ``<typed_start>``,
+``<typed_end>`` or ``<swipe>``, which SentencePiece tokenizes differently
+from llama.cpp when they are typed as ordinary text.
 """
 
 from __future__ import annotations
@@ -64,6 +77,15 @@ NEXT_WORD_CASES = 20
 TYPO_FIXES_PER_LEVEL = 10
 HALF_TYPED_CASES = 20
 TYPO_LEVELS = ("normal", "sloppy")
+CONTEXT_WINDOW_FACTOR = 4
+TOKENIZE = {"add_special": False, "parse_special": False}
+UNITS = "key widths, origin at the top-left of the first letter row"
+SCORE_DESCRIPTION = (
+    "Natural-log probability summed over the word's pieces and the end token, "
+    "with no length normalisation; the best score is kept per spelling. "
+    "The app port is held to a 1e-3 tolerance."
+)
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(frozen=True)
@@ -110,7 +132,11 @@ def _is_plain_word(text: str, minimum_letters: int = 2) -> bool:
 def _context_text(
     tokenizer: TokenizerInfo, examples: Examples, word: int
 ) -> str:
-    context = examples.context(word)
+    start = int(examples.word_starts[word])
+    document = int(np.searchsorted(examples.doc_offsets, start, side="right") - 1)
+    window = max(1, CONTEXT_WINDOW_FACTOR * int(examples.max_context_tokens))
+    first = max(int(examples.doc_offsets[document]), start - window)
+    context = examples.tokens[first:start]
     if context.size == 0:
         return ""
     return tokenizer.decode(context.tolist())
@@ -194,6 +220,7 @@ def _typo_taps(
     *,
     need_taps: bool = True,
     more_than: int | None = None,
+    truncate: bool = True,
 ) -> tuple[Tap, ...]:
     level = tap_config.level(level_name)
     for attempt in range(20):
@@ -201,9 +228,9 @@ def _typo_taps(
         taps = simulate_word(text, layout, level, rng).taps
         if more_than is not None:
             if len(taps) > more_than:
-                return taps[:max_taps]
+                return taps[:max_taps] if truncate else taps
         elif (not need_taps) or taps:
-            return taps[:max_taps]
+            return taps[:max_taps] if truncate else taps
     if more_than is not None:
         raise ValueError(
             f"could not simulate more than {more_than} taps for {text!r}"
@@ -323,6 +350,7 @@ def _edge_specs(
                 "edge-tap-cap",
                 max_taps,
                 more_than=max_taps,
+                truncate=False,
             )
         except ValueError:
             continue
@@ -350,6 +378,7 @@ def _edge_specs(
             "edge-tap-cap-fallback",
             max_taps,
             more_than=max_taps,
+            truncate=False,
         )
         tap_cap = (word, long_word, taps)
         tap_cap_level = clean.name
@@ -492,7 +521,7 @@ def _checked_context_ids(
 ) -> list[int]:
     """Tokenize with both SentencePiece and llama.cpp, stopping on any difference."""
     sentencepiece_ids = tokenizer.encode(text)
-    llama_ids = runner.tokenize(text)
+    llama_ids = runner.tokenize(text, **TOKENIZE)
     if llama_ids != sentencepiece_ids:
         raise RuntimeError(
             f"llama.cpp and SentencePiece tokenize the context of {where} differently: "
@@ -502,14 +531,47 @@ def _checked_context_ids(
     return [int(value) for value in sentencepiece_ids]
 
 
+def _layout_repo_path(
+    layout_path: Path, manifest: dict[str, Any]
+) -> str:
+    """The layout file's path relative to the repository root."""
+    raw = manifest.get("config", {}).get("raw", {})
+    raw_layout = raw.get("taps", {}).get("layout")
+    candidates: list[Path] = []
+    if isinstance(raw_layout, str):
+        raw_path = Path(raw_layout)
+        candidates.append(
+            (raw_path if raw_path.is_absolute() else REPO_ROOT / raw_path).resolve()
+        )
+    candidates.append(Path(layout_path).resolve())
+    root = REPO_ROOT.resolve()
+    for candidate in candidates:
+        try:
+            return candidate.relative_to(root).as_posix()
+        except ValueError:
+            continue
+    for candidate in candidates:
+        parts = candidate.parts
+        if "configs" in parts:
+            index = parts.index("configs")
+            if index > 0:
+                return Path(*parts[index:]).as_posix()
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.as_posix()
+    return Path(layout_path).as_posix()
+
+
 def _load_golden_run(
     run: Path, log: Callable[[str], None]
-) -> tuple[TokenizerInfo, Examples, Layout, TapConfig, int]:
+) -> tuple[TokenizerInfo, Examples, Layout, TapConfig, int, Path, str]:
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     _check_files_unchanged(manifest)
     resolved = manifest["config"]["resolved"]
     tokenizer = load_tokenizer(resolved["tokenizer_path"])
-    layout = load_layout(resolved["layout_path"])
+    layout_path = Path(resolved["layout_path"])
+    layout = load_layout(layout_path)
+    layout_repo_path = _layout_repo_path(layout_path, manifest)
     tap_config = load_tap_config(resolved["tap_config_path"])
     split_rule = manifest["data"].get("split_rule", "doc-index")
     examples = load_or_build_examples(
@@ -531,6 +593,8 @@ def _load_golden_run(
         layout,
         tap_config,
         int(resolved["max_target_tokens"]),
+        layout_path,
+        layout_repo_path,
     )
 
 
@@ -556,9 +620,15 @@ def build_golden(
     """Build the reference cases and their answers in memory."""
     run = Path(run)
     counts = counts or CaseCounts()
-    tokenizer, examples, layout, tap_config, max_word_tokens = _load_golden_run(
-        run, log
-    )
+    (
+        tokenizer,
+        examples,
+        layout,
+        tap_config,
+        max_word_tokens,
+        layout_path,
+        layout_repo_path,
+    ) = _load_golden_run(run, log)
     gguf = _find_gguf(run)
     letters_path = gguf.parent / LETTERS_NAME
     letters = load_letter_embeddings(gguf.parent, tokenizer.letter_token_ids)
@@ -595,14 +665,21 @@ def build_golden(
                 tokenizer, runner, spec.context_text, where
             )
             context_ids = ids[-max_context:] if max_context > 0 else []
-            taps = spec.taps[:max_taps]
-            if taps:
+            all_taps = spec.taps
+            prompt_taps = all_taps[:max_taps]
+            if all_taps:
                 tap_ids, tap_weights = blend_tap_tokens(
-                    taps, layout, tap_config, tokenizer
+                    all_taps, layout, tap_config, tokenizer
                 )
-                prompt = make_prompt(
-                    tokenizer, context_ids, tap_ids, tap_weights
-                )
+                if prompt_taps:
+                    prompt = make_prompt(
+                        tokenizer,
+                        context_ids,
+                        tap_ids[: len(prompt_taps)],
+                        tap_weights[: len(prompt_taps)],
+                    )
+                else:
+                    prompt = make_prompt(tokenizer, context_ids)
                 taps_json = [
                     {
                         "x": float(tap.x),
@@ -611,7 +688,7 @@ def build_golden(
                         "weights": [float(value) for value in weights_row],
                     }
                     for tap, row, weights_row in zip(
-                        taps, tap_ids, tap_weights
+                        all_taps, tap_ids, tap_weights
                     )
                 ]
             else:
@@ -628,6 +705,12 @@ def build_golden(
             }
             if spec.level is not None:
                 entry["level"] = spec.level
+            if spec.kind == "edge_tap_cap":
+                entry["note"] = (
+                    f"All {len(all_taps)} simulated taps are stored; prompt_ids "
+                    f"uses only the first {max_taps}, so the app must cap typed "
+                    f"taps at max_taps ({max_taps})."
+                )
             cases.append(entry)
 
         log(
@@ -653,6 +736,18 @@ def build_golden(
         "max_word_tokens": max_word_tokens,
         "max_context_tokens": int(examples.max_context_tokens),
         "max_taps": int(examples.max_taps),
+        "layout": {
+            "name": layout.name,
+            "path": layout_repo_path,
+            "sha256": sha256_file(layout_path),
+        },
+        "units": UNITS,
+        "blend": {
+            "k": tap_config.blend_k,
+            "temperature": tap_config.blend_temperature,
+        },
+        "score": SCORE_DESCRIPTION,
+        "tokenize": dict(TOKENIZE),
         "gguf": gguf.name,
         "gguf_sha256": sha256_file(gguf),
         "letters": LETTERS_NAME,
