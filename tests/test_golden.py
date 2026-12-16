@@ -284,6 +284,12 @@ def test_the_file_describes_scores(exported, golden_file):
     assert "1e-3" in score
 
 
+def test_the_file_records_the_cpu_only_llama_cpp_backend(exported, golden_file):
+    _, data = golden_file
+    assert data.get("llama_backend") == "cpu"
+    assert golden.llama_backend_name() == "cpu"
+
+
 def test_tap_cap_case_stores_all_taps_and_prompt_uses_the_cap(
     exported, golden_file
 ):

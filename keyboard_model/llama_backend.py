@@ -152,7 +152,7 @@ def build_library(cache_dir: Path | None = None) -> Path:
             [
                 compiler, "-O2", "-shared", "-fPIC", str(_SOURCE), "-o", str(built),
                 f"-I{source_tree}/include", f"-I{source_tree}/ggml/include",
-                f"-L{lib_dir}", "-lllama", f"-Wl,-rpath,{lib_dir}",
+                f"-L{lib_dir}", "-lllama", "-lggml", f"-Wl,-rpath,{lib_dir}",
             ],
             check=True,
             capture_output=True,
@@ -160,6 +160,17 @@ def build_library(cache_dir: Path | None = None) -> Path:
         )
         os.replace(built, target)
     return target
+
+
+def llama_backend_name() -> str:
+    """Which llama.cpp backend this build uses: ``"cpu"`` or ``"blas"``.
+
+    Read from the llama.cpp build's registered backends, not configured in
+    Python, so a reference file made by a BLAS build can be told apart.
+    """
+    lib = ctypes.CDLL(str(build_library()))
+    lib.kb_backend_name.restype = ctypes.c_char_p
+    return lib.kb_backend_name().decode("ascii")
 
 
 class LlamaRunner:
