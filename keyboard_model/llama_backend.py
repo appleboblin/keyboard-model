@@ -62,14 +62,64 @@ def write_letter_embeddings(state: dict[str, torch.Tensor], letter_token_ids: Se
     return path
 
 
-def load_letter_embeddings(directory: Path) -> dict[int, np.ndarray]:
-    """Token id -> embedding row, from the files ``write_letter_embeddings`` wrote."""
+def load_letter_embeddings(
+    directory: Path, letter_token_ids: Sequence[int] | None = None
+) -> dict[int, np.ndarray]:
+    """Token id -> embedding row, from the files ``write_letter_embeddings`` wrote.
+
+    The checksum covers the rows only, so the JSON's description of them is
+    checked too, and against the tokenizer's letter ids a to z when given:
+    rows mapped to the wrong letters would blend wrong taps without an error.
+    """
     info = json.loads((directory / LETTERS_INFO_NAME).read_text(encoding="utf-8"))
     raw = (directory / LETTERS_NAME).read_bytes()
     if hashlib.sha256(raw).hexdigest() != info["sha256"]:
         raise ValueError(f"{directory / LETTERS_NAME} does not match its checksum")
-    rows = np.frombuffer(raw, dtype="<f4").reshape(info["rows"], info["n_embd"])
-    return {int(token): rows[i] for i, token in enumerate(info["token_ids"])}
+    token_ids = [int(value) for value in info["token_ids"]]
+    if (
+        info.get("schema") != 1
+        or info.get("letters") != "abcdefghijklmnopqrstuvwxyz"
+        or info.get("dtype") != "float32"
+        or info.get("byte_order") != "little"
+        or info.get("rows") != 26
+        or len(token_ids) != 26
+        or len(set(token_ids)) != 26
+        or len(raw) != 26 * int(info.get("n_embd", 0)) * 4
+    ):
+        raise ValueError(f"{directory / LETTERS_INFO_NAME} does not describe 26 float32 letter rows")
+    if letter_token_ids is not None and token_ids != [int(value) for value in letter_token_ids]:
+        raise ValueError(f"{directory / LETTERS_INFO_NAME} maps the letters to other pieces than the tokenizer")
+    rows = np.frombuffer(raw, dtype="<f4").reshape(26, info["n_embd"])
+    return {token: rows[i] for i, token in enumerate(token_ids)}
+
+
+def check_letters_match_gguf(directory: Path) -> None:
+    """Refuse a letter file whose rows are not the f16 GGUF's own embedding
+    rows, e.g. written from a checkpoint other than the one exported.
+
+    The conversion stores the embedding table in f16, so the rows must equal
+    it exactly once rounded the same way.
+    """
+    gguf_path = directory / "model-f16.gguf"
+    source_tree = os.environ.get("LLAMA_CPP_SRC")
+    if not source_tree:
+        raise RuntimeError("LLAMA_CPP_SRC is not set; run inside `nix develop`")
+    if not gguf_path.is_file():
+        raise FileNotFoundError(f"no {gguf_path} to check the letter rows against")
+    import sys
+
+    if f"{source_tree}/gguf-py" not in sys.path:
+        sys.path.insert(0, f"{source_tree}/gguf-py")
+    import gguf
+
+    reader = gguf.GGUFReader(gguf_path)
+    table = next(t for t in reader.tensors if t.name == "token_embd.weight").data
+    for token_id, row in load_letter_embeddings(directory).items():
+        if not np.array_equal(row.astype(np.float16), np.asarray(table[token_id], dtype=np.float16)):
+            raise ValueError(
+                f"{directory / LETTERS_NAME} does not hold {gguf_path.name}'s embedding rows: "
+                "it was written from another checkpoint than the one exported"
+            )
 
 
 def _library_dir() -> Path:
@@ -102,7 +152,7 @@ def build_library(cache_dir: Path | None = None) -> Path:
             [
                 compiler, "-O2", "-shared", "-fPIC", str(_SOURCE), "-o", str(built),
                 f"-I{source_tree}/include", f"-I{source_tree}/ggml/include",
-                f"-L{lib_dir}", "-lllama", "-lgomp", f"-Wl,-rpath,{lib_dir}",
+                f"-L{lib_dir}", "-lllama", f"-Wl,-rpath,{lib_dir}",
             ],
             check=True,
             capture_output=True,
@@ -122,6 +172,7 @@ class LlamaRunner:
     """
 
     def __init__(self, gguf: Path, n_ctx: int = 256, threads: int | None = None) -> None:
+        self._handle = None  # close() runs from __del__ even if loading fails
         lib = ctypes.CDLL(str(build_library()))
         lib.kb_open.restype = ctypes.c_void_p
         lib.kb_open.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]

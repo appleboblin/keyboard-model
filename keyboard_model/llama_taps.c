@@ -7,10 +7,13 @@
 
 #include "llama.h"
 
-// llama.cpp's CPU code runs on OpenMP, whose pool otherwise takes every core
-// and spins there whatever n_threads says: two scoring runs at once then
-// crawl (appleboblin/keyboard-model#38).  libgomp comes with libllama.
-void omp_set_num_threads(int n);
+// llama.cpp's CPU code runs on OpenMP where it was built with it, and without
+// a limit its pool takes every core and spins there whatever n_threads says:
+// two scoring runs at once then crawl (appleboblin/keyboard-model#38).  Weak,
+// so a llama.cpp without OpenMP still loads; the limit is set only around
+// each decode and put back after, so nothing else in the process feels it.
+__attribute__((weak)) void omp_set_num_threads(int n);
+__attribute__((weak)) int omp_get_max_threads(void);
 
 typedef struct {
     struct llama_model * model;
@@ -20,6 +23,7 @@ typedef struct {
     int n_ctx;
     int n_embd;
     int n_vocab;
+    int n_threads;
 } kb_model;
 
 static void kb_quiet(enum ggml_log_level level, const char * text, void * data) {
@@ -31,7 +35,6 @@ static void kb_quiet(enum ggml_log_level level, const char * text, void * data) 
 
 kb_model * kb_open(const char * path, int n_ctx, int n_threads) {
     llama_log_set(kb_quiet, NULL);
-    omp_set_num_threads(n_threads);
     llama_backend_init();
     struct llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;
@@ -56,6 +59,7 @@ kb_model * kb_open(const char * path, int n_ctx, int n_threads) {
     kb->model = model;
     kb->ctx = ctx;
     kb->n_ctx = n_ctx;
+    kb->n_threads = n_threads;
     kb->n_embd = llama_model_n_embd_inp(model);
     kb->n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
     kb->tokens = llama_batch_init(n_ctx, 0, 1);
@@ -81,6 +85,17 @@ static void kb_fill(struct llama_batch * batch, int n, int pos0, int last_logits
     }
 }
 
+static int kb_decode(kb_model * kb, struct llama_batch batch) {
+    if (omp_set_num_threads == NULL || omp_get_max_threads == NULL) {
+        return llama_decode(kb->ctx, batch);
+    }
+    int before = omp_get_max_threads();
+    omp_set_num_threads(kb->n_threads);
+    int status = llama_decode(kb->ctx, batch);
+    omp_set_num_threads(before);
+    return status;
+}
+
 // Feed ``n`` token ids at positions pos0.. ; 0 on success.
 int kb_decode_tokens(kb_model * kb, const int * ids, int n, int pos0, int last_logits) {
     if (n <= 0 || pos0 + n > kb->n_ctx) {
@@ -90,7 +105,7 @@ int kb_decode_tokens(kb_model * kb, const int * ids, int n, int pos0, int last_l
         kb->tokens.token[i] = ids[i];
     }
     kb_fill(&kb->tokens, n, pos0, last_logits);
-    return llama_decode(kb->ctx, kb->tokens);
+    return kb_decode(kb, kb->tokens);
 }
 
 // Feed ``n`` input embeddings (n * n_embd floats, row-major) at pos0.. .
@@ -102,7 +117,7 @@ int kb_decode_embeds(kb_model * kb, const float * rows, int n, int pos0, int las
         kb->embeds.embd[i] = rows[i];
     }
     kb_fill(&kb->embeds, n, pos0, last_logits);
-    return llama_decode(kb->ctx, kb->embeds);
+    return kb_decode(kb, kb->embeds);
 }
 
 // The next-piece logits after the last position fed with last_logits set.

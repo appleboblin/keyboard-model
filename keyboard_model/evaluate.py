@@ -757,7 +757,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if gguf is None or not gguf.is_file():
             raise FileNotFoundError("--backend llama needs a GGUF file: pass --gguf or export the run")
-        letters = load_letter_embeddings(gguf.parent)
+        letters = load_letter_embeddings(gguf.parent, loaded.tokenizer.letter_token_ids)
         # The search's own PyTorch work is tiny; its default thread pool only
         # fights llama.cpp (and any other scoring run) for the cores.
         torch.set_num_threads(args.threads or 1)

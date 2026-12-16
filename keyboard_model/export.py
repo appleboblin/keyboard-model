@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,12 @@ import torch
 from safetensors.torch import save_file
 
 from .data import load_tokenizer
-from .llama_backend import write_letter_embeddings
+from .llama_backend import (
+    LETTERS_INFO_NAME,
+    LETTERS_NAME,
+    check_letters_match_gguf,
+    write_letter_embeddings,
+)
 from .manifest import sha256_file, write_manifest
 from .model import ModelConfig
 from .predict import NEXT_WORD_PROMPTS, sample
@@ -320,6 +326,7 @@ def run_export(
     letters = write_letter_embeddings(
         payload["model"], payload["tokenizer"]["letter_token_ids"], output_dir / "gguf"
     )
+    check_letters_match_gguf(output_dir / "gguf")
     checks: list[dict[str, Any]] = []
     chat_load: dict[str, Any] | None = None
     if not skip_check:
@@ -338,7 +345,7 @@ def run_export(
     )
 
     manifest["export"] = {
-        "checkpoint": str(checkpoint),
+        "checkpoint": str(checkpoint.resolve()),
         "hf_dir": str(hf_dir),
         "output_dir": str(output_dir),
         "quantization": quantization,
@@ -385,11 +392,19 @@ def write_letters_only(run_dir: Path, checkpoint: Path | None, output_dir: Path 
             "no checkpoint: pass --checkpoint, the one the run's GGUF was made from"
         )
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
-    return write_letter_embeddings(
-        payload["model"],
-        payload["tokenizer"]["letter_token_ids"],
-        (output_dir or Path(exported.get("output_dir", run_dir))) / "gguf",
-    )
+    directory = (output_dir or Path(exported.get("output_dir", run_dir))) / "gguf"
+    if not (directory / "model-f16.gguf").is_file():
+        raise FileNotFoundError(f"no {directory / 'model-f16.gguf'}: export the run first")
+    # Written aside first: a checkpoint changed since the export (a resumed
+    # run's best.pt, say) must not replace good rows with wrong ones.
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        staged = Path(scratch)
+        write_letter_embeddings(payload["model"], payload["tokenizer"]["letter_token_ids"], staged)
+        (staged / "model-f16.gguf").symlink_to((directory / "model-f16.gguf").resolve())
+        check_letters_match_gguf(staged)
+        for name in (LETTERS_NAME, LETTERS_INFO_NAME):
+            os.replace(staged / name, directory / name)
+    return directory / LETTERS_NAME
 
 
 def main(argv: list[str] | None = None) -> int:

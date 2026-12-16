@@ -201,3 +201,53 @@ def test_the_evaluation_scores_the_gguf_with_one_flag(exported, tmp_path):
     assert [e["target"] for e in report["examples"]["next_word"]] == [
         e["target"] for e in torch_report["examples"]["next_word"]
     ]
+
+
+def test_letters_only_refuses_a_checkpoint_other_than_the_exported_one(exported, tmp_path):
+    run, checkpoint = exported
+    good = (run / "gguf" / LETTERS_NAME).read_bytes()
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    payload["model"]["model.embed_tokens.weight"] = payload["model"]["model.embed_tokens.weight"] * 1.01
+    other = tmp_path / "resumed.pt"
+    torch.save(payload, other)
+    with pytest.raises(ValueError, match="another checkpoint"):
+        write_letters_only(run, other, None)
+    # The good rows stay.
+    assert (run / "gguf" / LETTERS_NAME).read_bytes() == good
+
+
+def test_a_letter_file_mapping_letters_to_other_pieces_is_refused(exported, loaded, tmp_path):
+    run, _ = exported
+    for name in (LETTERS_NAME, LETTERS_INFO_NAME):
+        shutil.copy(run / "gguf" / name, tmp_path / name)
+    info = json.loads((tmp_path / LETTERS_INFO_NAME).read_text())
+    info["token_ids"][0], info["token_ids"][25] = info["token_ids"][25], info["token_ids"][0]
+    (tmp_path / LETTERS_INFO_NAME).write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="other pieces"):
+        load_letter_embeddings(tmp_path, loaded.tokenizer.letter_token_ids)
+    info["n_embd"] += 1
+    (tmp_path / LETTERS_INFO_NAME).write_text(json.dumps(info))
+    with pytest.raises(ValueError, match="26 float32"):
+        load_letter_embeddings(tmp_path)
+
+
+def test_a_failed_load_raises_only_its_own_error(tmp_path, monkeypatch):
+    unraisable = []
+    monkeypatch.setattr("sys.unraisablehook", unraisable.append)
+    with pytest.raises(RuntimeError, match="could not load"):
+        LlamaRunner(tmp_path / "missing.gguf")
+    import gc
+
+    gc.collect()
+    assert unraisable == []
+
+
+def test_the_runner_leaves_the_process_openmp_limit_as_it_found_it(exported):
+    import ctypes
+
+    run, _ = exported
+    gomp = ctypes.CDLL("libgomp.so.1")
+    gomp.omp_set_num_threads(3)
+    one = LlamaRunner(run / "gguf" / "model-f16.gguf", n_ctx=64, threads=1)
+    one.logits([1, 2, 3])
+    assert gomp.omp_get_max_threads() == 3
