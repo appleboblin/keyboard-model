@@ -15,7 +15,8 @@ context window before the word (or from the document start), then tokenized
 again so the last 32 ids come from a real text stream.  The file also records
 the model's beam width and word piece cap, the blend settings and score
 definition, the tap layout, and the GGUF's, letter file's and layout file's
-sha256 values.
+sha256 values.  ``llama_backend`` records the llama.cpp build that scored it:
+``cpu`` for the CPU-only build the phone uses, or ``blas`` for a BLAS build.
 
 The top-level ``score`` field defines the stored log-scores: natural-log
 probabilities summed over the word's pieces and the end token, with no length
@@ -60,6 +61,7 @@ from .llama_backend import (
     LETTERS_NAME,
     LlamaRunner,
     LlamaWordSearch,
+    llama_backend_name,
     load_letter_embeddings,
 )
 from .manifest import sha256_file
@@ -748,6 +750,7 @@ def build_golden(
         },
         "score": SCORE_DESCRIPTION,
         "tokenize": dict(TOKENIZE),
+        "llama_backend": llama_backend_name(),
         "gguf": gguf.name,
         "gguf_sha256": sha256_file(gguf),
         "letters": LETTERS_NAME,

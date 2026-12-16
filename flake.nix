@@ -30,6 +30,10 @@
             transformers
             (if rocm then torchWithRocm else torch)
           ]);
+
+          # The phone runs llama.cpp without BLAS; matching it keeps the
+          # reference scores on the same path as the app (#43).
+          llama-cpp = pkgs.llama-cpp.override { blasSupport = false; };
         in
         {
           default = pkgs.mkShell {
@@ -39,7 +43,7 @@
               python
               pkgs.git
               pkgs.curl
-              pkgs.llama-cpp
+              llama-cpp
             ] ++ pkgs.lib.optionals rocm [
               pkgs.rocmPackages.rocminfo
               pkgs.rocmPackages.rocm-smi
@@ -48,7 +52,7 @@
             # llama.cpp's converter ships with its source, not its binary.
             # The binary and the source come from the same pinned nixpkgs
             # revision, so the GGUF format matches llama-cli.
-            LLAMA_CPP_SRC = "${pkgs.llama-cpp.src}";
+            LLAMA_CPP_SRC = "${llama-cpp.src}";
 
             shellHook = ''
               echo "keyboard-model: Python $(python --version 2>&1 | cut -d' ' -f2)"

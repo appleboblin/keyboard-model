@@ -4,7 +4,9 @@
 // can't safely build llama.cpp's parameter structs, so this file does.
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include "ggml-backend.h"
 #include "llama.h"
 
 // llama.cpp's CPU code runs on OpenMP where it was built with it, and without
@@ -69,6 +71,22 @@ kb_model * kb_open(const char * path, int n_ctx, int n_threads) {
 
 int kb_n_embd(const kb_model * kb) { return kb->n_embd; }
 int kb_n_vocab(const kb_model * kb) { return kb->n_vocab; }
+
+// Which backend this llama.cpp build registers for accelerated maths:
+// "blas" for a BLAS build, "cpu" for the CPU-only build the phone uses.
+const char * kb_backend_name(void) {
+    llama_backend_init();
+    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_ACCEL) {
+            const char * name = ggml_backend_dev_name(dev);
+            if (name != NULL && strstr(name, "BLAS") != NULL) {
+                return "blas";
+            }
+        }
+    }
+    return "cpu";
+}
 
 // Tokenize text with llama.cpp's own tokenizer, without adding BOS/EOS.
 // Returns the token count, or a negative number when the buffer is too small.

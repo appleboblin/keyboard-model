@@ -740,9 +740,8 @@ def llama_speed(gguf: Path, threads: int = 4) -> dict[str, Any]:
     a 40-token prompt, then 4 generated tokens. A phone is slower; this is
     for comparing models, not a phone measurement.
 
-    Batches of 16 tokens keep llama.cpp on its own CPU code: from 32 tokens
-    up, this build hands the prompt to BLAS, which is about 80 times slower
-    for prompts this short.
+    Batches of 16 tokens keep prompt sizes small; the dev shell's llama.cpp
+    is CPU-only, matching the phone.
     """
     tool = shutil.which("llama-bench")
     if tool is None:
