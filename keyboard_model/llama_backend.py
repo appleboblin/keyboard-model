@@ -191,6 +191,16 @@ class LlamaRunner:
         lib.kb_decode_embeds.restype = ctypes.c_int
         lib.kb_last_logits.argtypes = [ctypes.c_void_p]
         lib.kb_last_logits.restype = ctypes.POINTER(ctypes.c_float)
+        lib.kb_tokenize.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+        ]
+        lib.kb_tokenize.restype = ctypes.c_int
         lib.kb_close.argtypes = [ctypes.c_void_p]
         self._lib = lib
         threads = threads or min(8, os.cpu_count() or 1)
@@ -222,6 +232,7 @@ class LlamaRunner:
             raise ValueError("nothing to feed")
         if len(items) > self.n_ctx:
             raise ValueError(f"{len(items)} positions do not fit a context of {self.n_ctx}")
+        self._check_open()
         keys = [self._key(item) for item in items]
         common = 0
         for old, new in zip(self._fed, keys):
@@ -261,6 +272,43 @@ class LlamaRunner:
         pointer = self._lib.kb_last_logits(self._handle)
         return np.ctypeslib.as_array(pointer, shape=(self.n_vocab,)).copy()
 
+    def _check_open(self) -> None:
+        if not self._handle:
+            raise RuntimeError("the runner is closed")
+
+    def tokenize(
+        self,
+        text: str,
+        *,
+        add_special: bool = False,
+        parse_special: bool = False,
+    ) -> list[int]:
+        """Token ids for ``text`` from llama.cpp's own tokenizer.
+
+        By default no BOS/EOS is added and special token text is tokenized
+        as plain text, matching SentencePiece's ``encode`` for context text.
+        """
+        self._check_open()
+        data = text.encode("utf-8")
+        capacity = max(1, len(data) + 16)
+        while True:
+            buffer = (ctypes.c_int * capacity)()
+            count = self._lib.kb_tokenize(
+                self._handle,
+                data,
+                len(data),
+                int(add_special),
+                int(parse_special),
+                buffer,
+                capacity,
+            )
+            if count >= 0:
+                return [int(buffer[index]) for index in range(count)]
+            needed = -count
+            if needed <= capacity:
+                raise RuntimeError(f"llama.cpp could not tokenize text: status {count}")
+            capacity = needed + 16
+
 
 class LlamaWordSearch(WordSearch):
     """``WordSearch`` with every forward pass run by llama.cpp on a GGUF file.
@@ -296,11 +344,15 @@ class LlamaWordSearch(WordSearch):
         items.extend(int(value) for value in word)
         return items
 
-    def words(self, prompts: Sequence[Prompt], top: int = 3) -> list[list[str]]:
+    def _scored(self, prompts: Sequence[Prompt], top: int = 3) -> list[list[tuple[str, float]]]:
         # One prompt at a time: the base search steps every prompt of a batch
         # in turn, which would make the runner re-feed a whole prompt on
         # almost every call instead of only the word's newest piece.
-        return [guesses for prompt in prompts for guesses in super().words([prompt], top)]
+        return [
+            entries
+            for prompt in prompts
+            for entries in super()._scored([prompt], top)
+        ]
 
     def _last_logprobs(self, prompts: Sequence[Prompt], words: Sequence[Sequence[int]]) -> torch.Tensor:
         rows = [self.runner.logits(self._items(prompt, word)) for prompt, word in zip(prompts, words)]

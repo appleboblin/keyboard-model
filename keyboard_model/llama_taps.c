@@ -70,6 +70,28 @@ kb_model * kb_open(const char * path, int n_ctx, int n_threads) {
 int kb_n_embd(const kb_model * kb) { return kb->n_embd; }
 int kb_n_vocab(const kb_model * kb) { return kb->n_vocab; }
 
+// Tokenize text with llama.cpp's own tokenizer, without adding BOS/EOS.
+// Returns the token count, or a negative number when the buffer is too small.
+int kb_tokenize(
+    const kb_model * kb,
+    const char * text,
+    int text_len,
+    int add_special,
+    int parse_special,
+    int * out,
+    int capacity
+) {
+    return llama_tokenize(
+        llama_model_get_vocab(kb->model),
+        text,
+        text_len,
+        (llama_token *) out,
+        capacity,
+        add_special != 0,
+        parse_special != 0
+    );
+}
+
 // Drop every cached position from ``pos`` on.
 int kb_truncate(kb_model * kb, int pos) {
     return llama_memory_seq_rm(llama_get_memory(kb->ctx), 0, pos, -1) ? 0 : -1;
