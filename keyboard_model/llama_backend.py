@@ -102,7 +102,7 @@ def build_library(cache_dir: Path | None = None) -> Path:
             [
                 compiler, "-O2", "-shared", "-fPIC", str(_SOURCE), "-o", str(built),
                 f"-I{source_tree}/include", f"-I{source_tree}/ggml/include",
-                f"-L{lib_dir}", "-lllama", f"-Wl,-rpath,{lib_dir}",
+                f"-L{lib_dir}", "-lllama", "-lgomp", f"-Wl,-rpath,{lib_dir}",
             ],
             check=True,
             capture_output=True,

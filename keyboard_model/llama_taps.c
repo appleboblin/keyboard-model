@@ -7,6 +7,11 @@
 
 #include "llama.h"
 
+// llama.cpp's CPU code runs on OpenMP, whose pool otherwise takes every core
+// and spins there whatever n_threads says: two scoring runs at once then
+// crawl (appleboblin/keyboard-model#38).  libgomp comes with libllama.
+void omp_set_num_threads(int n);
+
 typedef struct {
     struct llama_model * model;
     struct llama_context * ctx;
@@ -26,6 +31,7 @@ static void kb_quiet(enum ggml_log_level level, const char * text, void * data) 
 
 kb_model * kb_open(const char * path, int n_ctx, int n_threads) {
     llama_log_set(kb_quiet, NULL);
+    omp_set_num_threads(n_threads);
     llama_backend_init();
     struct llama_model_params model_params = llama_model_default_params();
     model_params.n_gpu_layers = 0;

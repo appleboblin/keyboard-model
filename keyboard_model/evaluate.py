@@ -459,13 +459,15 @@ def evaluate_checkpoint(
     unseen_only: bool = False,
     hash_dir: Path | None = None,
     search: WordSearch | None = None,
+    progress: bool = False,
 ) -> dict[str, Any]:
     """Score next word, typo fix per level and half-word completion.
 
     ``hash_dir`` is where ``--unseen-only`` keeps the training-word hashes on
     a big pool (see ``training_hashes``).  ``search`` replaces the PyTorch
     search, e.g. with ``llama_backend.LlamaWordSearch`` to score a GGUF file;
-    the words, prompts and taps are the same either way.
+    the words, prompts and taps are the same either way.  ``progress`` prints
+    a line to stderr after each batch with the words done and the time left.
     """
     next_pool = examples.val_next_pool
     if next_pool.size == 0:
@@ -538,10 +540,24 @@ def evaluate_checkpoint(
         search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
     targets = [text for _, text in chosen]
 
+    # Next word, one typo pass per level, and the half-word pass.
+    total = len(chosen) * (len(tap_config.levels) + 2)
+    done = 0
+    started = time.monotonic()
+
     def run(prompts: list[Prompt]) -> list[list[str]]:
+        nonlocal done
         out: list[list[str]] = []
         for start in range(0, len(prompts), batch):
             out.extend(search.words(prompts[start : start + batch]))
+            done += len(prompts[start : start + batch])
+            if progress:
+                elapsed = time.monotonic() - started
+                left = elapsed / done * (total - done)
+                print(
+                    f"{done}/{total} searches, {elapsed / 60:.1f} min in, about {left / 60:.0f} min left",
+                    file=sys.stderr, flush=True,
+                )
         return out
 
     max_taps = getattr(examples, "max_taps", None)
@@ -742,6 +758,9 @@ def main(argv: list[str] | None = None) -> int:
         if gguf is None or not gguf.is_file():
             raise FileNotFoundError("--backend llama needs a GGUF file: pass --gguf or export the run")
         letters = load_letter_embeddings(gguf.parent)
+        # The search's own PyTorch work is tiny; its default thread pool only
+        # fights llama.cpp (and any other scoring run) for the cores.
+        torch.set_num_threads(args.threads or 1)
         search = LlamaWordSearch(
             LlamaRunner(gguf, threads=args.threads), loaded.tokenizer, letters,
             max_word_tokens=loaded.max_word_tokens,
@@ -751,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
         loaded.model, loaded.tokenizer, loaded.examples, loaded.layout, loaded.tap_config,
         torch.device(args.device), args.words, args.seed,
         max_word_tokens=loaded.max_word_tokens, bfloat16=loaded.bfloat16,
-        unseen_only=args.unseen_only, hash_dir=loaded.hash_dir, search=search,
+        unseen_only=args.unseen_only, hash_dir=loaded.hash_dir, search=search, progress=True,
     )
     report["checkpoint"] = str(loaded.checkpoint)
     report["backend"] = args.backend
