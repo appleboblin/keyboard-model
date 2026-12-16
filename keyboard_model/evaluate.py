@@ -114,6 +114,18 @@ class WordSearch:
         bfloat16: bool | None = None,
     ) -> None:
         self.model = model
+        self._init_search(tokenizer, model.config.vocab_size, device, beam, max_word_tokens, bfloat16)
+
+    def _init_search(
+        self,
+        tokenizer: TokenizerInfo,
+        vocab: int,
+        device: torch.device,
+        beam: int,
+        max_word_tokens: int,
+        bfloat16: bool | None,
+    ) -> None:
+        """Everything but the model: shared with the llama.cpp search."""
         self.tokenizer = tokenizer
         self.device = device
         self.beam = beam
@@ -122,7 +134,6 @@ class WordSearch:
         # Score in the precision the run trained in: bf16 on the GPU unless
         # the run asked for float32.
         self.bfloat16 = device.type == "cuda" if bfloat16 is None else bfloat16 and device.type == "cuda"
-        vocab = model.config.vocab_size
         processor = tokenizer.processor
         special = {
             tokenizer.pad_id,
@@ -447,11 +458,16 @@ def evaluate_checkpoint(
     bfloat16: bool | None = None,
     unseen_only: bool = False,
     hash_dir: Path | None = None,
+    search: WordSearch | None = None,
+    progress: bool = False,
 ) -> dict[str, Any]:
     """Score next word, typo fix per level and half-word completion.
 
     ``hash_dir`` is where ``--unseen-only`` keeps the training-word hashes on
-    a big pool (see ``training_hashes``).
+    a big pool (see ``training_hashes``).  ``search`` replaces the PyTorch
+    search, e.g. with ``llama_backend.LlamaWordSearch`` to score a GGUF file;
+    the words, prompts and taps are the same either way.  ``progress`` prints
+    a line to stderr after each batch with the words done and the time left.
     """
     next_pool = examples.val_next_pool
     if next_pool.size == 0:
@@ -520,13 +536,28 @@ def evaluate_checkpoint(
                 f"the run has no held-out words to score: none of {drawn:,} drawn "
                 f"was a plain word{' never trained on' if unseen_only else ''}"
             )
-    search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
+    if search is None:
+        search = WordSearch(model, tokenizer, device, max_word_tokens=max_word_tokens, bfloat16=bfloat16)
     targets = [text for _, text in chosen]
 
+    # Next word, one typo pass per level, and the half-word pass.
+    total = len(chosen) * (len(tap_config.levels) + 2)
+    done = 0
+    started = time.monotonic()
+
     def run(prompts: list[Prompt]) -> list[list[str]]:
+        nonlocal done
         out: list[list[str]] = []
         for start in range(0, len(prompts), batch):
             out.extend(search.words(prompts[start : start + batch]))
+            done += len(prompts[start : start + batch])
+            if progress:
+                elapsed = time.monotonic() - started
+                left = elapsed / done * (total - done)
+                print(
+                    f"{done}/{total} searches, {elapsed / 60:.1f} min in, about {left / 60:.0f} min left",
+                    file=sys.stderr, flush=True,
+                )
         return out
 
     max_taps = getattr(examples, "max_taps", None)
@@ -597,7 +628,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--gguf", type=Path, default=None, help="time this GGUF with llama-bench (default: the run's own)")
+    parser.add_argument("--gguf", type=Path, default=None, help="the GGUF to time with llama-bench, and to score with --backend llama (default: the run's own)")
+    parser.add_argument(
+        "--backend",
+        choices=("torch", "llama"),
+        default="torch",
+        help="score the checkpoint in PyTorch, or the GGUF file through llama.cpp with taps as blended letter embeddings",
+    )
+    parser.add_argument("--threads", type=int, default=None, help="llama.cpp threads for --backend llama")
     parser.add_argument(
         "--unseen-only",
         action="store_true",
@@ -712,14 +750,33 @@ def llama_speed(gguf: Path, threads: int = 4) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     loaded = load_run(args.run, args.checkpoint, args.device)
+    gguf = args.gguf or next(iter(sorted((args.run / "gguf").glob("model-q*.gguf"))), None)
+    search = None
+    if args.backend == "llama":
+        from .llama_backend import LlamaRunner, LlamaWordSearch, load_letter_embeddings
+
+        if gguf is None or not gguf.is_file():
+            raise FileNotFoundError("--backend llama needs a GGUF file: pass --gguf or export the run")
+        letters = load_letter_embeddings(gguf.parent, loaded.tokenizer.letter_token_ids)
+        # The search's own PyTorch work is tiny; its default thread pool only
+        # fights llama.cpp (and any other scoring run) for the cores.
+        torch.set_num_threads(args.threads or 1)
+        search = LlamaWordSearch(
+            LlamaRunner(gguf, threads=args.threads), loaded.tokenizer, letters,
+            max_word_tokens=loaded.max_word_tokens,
+        )
+    started = time.monotonic()
     report = evaluate_checkpoint(
         loaded.model, loaded.tokenizer, loaded.examples, loaded.layout, loaded.tap_config,
         torch.device(args.device), args.words, args.seed,
         max_word_tokens=loaded.max_word_tokens, bfloat16=loaded.bfloat16,
-        unseen_only=args.unseen_only, hash_dir=loaded.hash_dir,
+        unseen_only=args.unseen_only, hash_dir=loaded.hash_dir, search=search, progress=True,
     )
     report["checkpoint"] = str(loaded.checkpoint)
-    gguf = args.gguf or next(iter(sorted((args.run / "gguf").glob("model-q*.gguf"))), None)
+    report["backend"] = args.backend
+    report["seconds"] = round(time.monotonic() - started, 1)
+    if args.backend == "llama":
+        report["scored_gguf"] = str(gguf)
     if gguf is not None and gguf.is_file() and shutil.which("llama-bench"):
         report["llama_cpp_speed"] = llama_speed(gguf)
         report["llama_cpp_speed"]["gguf"] = str(gguf)

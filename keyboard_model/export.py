@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,12 @@ import torch
 from safetensors.torch import save_file
 
 from .data import load_tokenizer
+from .llama_backend import (
+    LETTERS_INFO_NAME,
+    LETTERS_NAME,
+    check_letters_match_gguf,
+    write_letter_embeddings,
+)
 from .manifest import sha256_file, write_manifest
 from .model import ModelConfig
 from .predict import NEXT_WORD_PROMPTS, sample
@@ -316,6 +323,10 @@ def run_export(
     conversion = convert_gguf(
         hf_dir, output_dir / "gguf", quantization, llama_cpp_src
     )
+    letters = write_letter_embeddings(
+        payload["model"], payload["tokenizer"]["letter_token_ids"], output_dir / "gguf"
+    )
+    check_letters_match_gguf(output_dir / "gguf")
     checks: list[dict[str, Any]] = []
     chat_load: dict[str, Any] | None = None
     if not skip_check:
@@ -334,11 +345,12 @@ def run_export(
     )
 
     manifest["export"] = {
-        "checkpoint": str(checkpoint),
+        "checkpoint": str(checkpoint.resolve()),
         "hf_dir": str(hf_dir),
         "output_dir": str(output_dir),
         "quantization": quantization,
         "conversion": conversion,
+        "letter_embeddings": str(letters),
         "llama_cli_checks": checks,
         "llama_cli_load": chat_load,
         "samples": str(samples_path),
@@ -360,11 +372,46 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="directory for hf/, gguf/ and samples.json (default: the run)",
     )
     parser.add_argument("--skip-check", action="store_true")
+    parser.add_argument(
+        "--letters-only",
+        action="store_true",
+        help=(
+            "only write gguf/letter-embeddings.f32 for a run exported before it "
+            "existed, from the checkpoint the run's GGUF was made from"
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def write_letters_only(run_dir: Path, checkpoint: Path | None, output_dir: Path | None) -> Path:
+    manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    exported = manifest.get("export") or {}
+    checkpoint = checkpoint or (Path(exported["checkpoint"]) if exported.get("checkpoint") else None)
+    if checkpoint is None or not checkpoint.is_file():
+        raise FileNotFoundError(
+            "no checkpoint: pass --checkpoint, the one the run's GGUF was made from"
+        )
+    payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    directory = (output_dir or Path(exported.get("output_dir", run_dir))) / "gguf"
+    if not (directory / "model-f16.gguf").is_file():
+        raise FileNotFoundError(f"no {directory / 'model-f16.gguf'}: export the run first")
+    # Written aside first: a checkpoint changed since the export (a resumed
+    # run's best.pt, say) must not replace good rows with wrong ones.
+    with tempfile.TemporaryDirectory(dir=directory) as scratch:
+        staged = Path(scratch)
+        write_letter_embeddings(payload["model"], payload["tokenizer"]["letter_token_ids"], staged)
+        (staged / "model-f16.gguf").symlink_to((directory / "model-f16.gguf").resolve())
+        check_letters_match_gguf(staged)
+        for name in (LETTERS_NAME, LETTERS_INFO_NAME):
+            os.replace(staged / name, directory / name)
+    return directory / LETTERS_NAME
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.letters_only:
+        print(f"letters: {write_letters_only(args.run, args.checkpoint, args.output)}")
+        return 0
     export = run_export(
         args.run,
         checkpoint=args.checkpoint,
@@ -373,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
         skip_check=args.skip_check,
         output_dir=args.output,
     )
+    print(f"letters: {export['letter_embeddings']}")
     print(
         f"GGUF {export['conversion']['gguf']['path']} "
         f"({export['conversion']['gguf']['bytes'] / 1_000_000:.2f} MB, "
