@@ -184,8 +184,8 @@ class WordSearch:
         rows = torch.arange(len(items), device=self.device)
         return logits[rows, last].float().log_softmax(-1)
 
-    def words(self, prompts: Sequence[Prompt], top: int = 3) -> list[list[str]]:
-        """The ``top`` most likely whole words after each prompt."""
+    def _scored(self, prompts: Sequence[Prompt], top: int = 3) -> list[list[tuple[str, float]]]:
+        """The ``top`` most likely whole words after each prompt, with scores."""
         # Live hypotheses: (example index, pieces so far, log probability).
         live: list[tuple[int, list[int], float]] = [(i, [], 0.0) for i in range(len(prompts))]
         # Finished words by their text, keeping the best score: two spellings
@@ -224,8 +224,25 @@ class WordSearch:
                         continue
                     live.append((example, word, score))
         return [
-            sorted(done, key=done.__getitem__, reverse=True)[:top] for done in finished
+            [
+                (word, float(done[word]))
+                for word in sorted(done, key=done.__getitem__, reverse=True)[:top]
+            ]
+            for done in finished
         ]
+
+    def words(self, prompts: Sequence[Prompt], top: int = 3) -> list[list[str]]:
+        """The ``top`` most likely whole words after each prompt."""
+        return [
+            [word for word, _ in entries]
+            for entries in self.words_with_scores(prompts, top)
+        ]
+
+    def words_with_scores(
+        self, prompts: Sequence[Prompt], top: int = 3
+    ) -> list[list[tuple[str, float]]]:
+        """Like ``words``, keeping each word's beam log-score."""
+        return self._scored(prompts, top)
 
 
 def _rates(guesses: Sequence[Sequence[str]], targets: Sequence[str]) -> dict[str, float]:
