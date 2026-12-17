@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -603,6 +604,7 @@ def _typed_case(
     time_ms: int = 1_000,
     heliboard_space: str | None = None,
     picked_from_strip: bool = False,
+    known: bool = False,
 ) -> bench_log.Case:
     return bench_log.Case(
         commit=bench_log.LogCommit(
@@ -619,6 +621,7 @@ def _typed_case(
         taps=(),
         heliboard_space=right if heliboard_space is None else heliboard_space,
         picked_from_strip=picked_from_strip,
+        known=known,
     )
 
 
@@ -731,7 +734,431 @@ def test_bench_log_option_validation(tmp_path):
             "2.5",
             "--tap-temperature",
             "0.5",
+            "--dictionary",
+            "main_en-US.dict",
         ]
     )
     assert args.exact_tap_bonus == 2.5
     assert args.tap_temperature == 0.5
+    assert args.dictionary == Path("main_en-US.dict")
+
+
+def _dictionary_char_bytes(character: str) -> bytes:
+    code_point = ord(character)
+    if 0x20 <= code_point <= 0xFF:
+        return bytes([code_point])
+    return code_point.to_bytes(3, "big")
+
+
+def make_dictionary(path: Path, words: list[str]) -> Path:
+    """Write a tiny version-202 HeliBoard binary dictionary."""
+
+    class Node:
+        def __init__(self):
+            self.terminal = False
+            self.children: dict[str, Node] = {}
+
+    class Array:
+        def __init__(self, nodes: list[tuple[str, Node]]):
+            self.nodes = nodes
+            self.address = 0
+            self.child_arrays: dict[int, Array] = {}
+
+    root = Node()
+    for word in words:
+        node = root
+        for character in word:
+            node = node.children.setdefault(character, Node())
+        node.terminal = True
+
+    def node_size(character: str, node: Node) -> int:
+        return (
+            1
+            + len(_dictionary_char_bytes(character))
+            + (1 if node.terminal else 0)
+            + (3 if node.children else 0)
+        )
+
+    def array_size(nodes: list[tuple[str, Node]]) -> int:
+        count_size = 1 if len(nodes) < 0x80 else 2
+        return count_size + sum(
+            node_size(character, node) for character, node in nodes
+        )
+
+    root_array = Array(list(root.children.items()))
+    arrays = [root_array]
+    offset = array_size(root_array.nodes)
+    index = 0
+    while index < len(arrays):
+        array = arrays[index]
+        index += 1
+        for node_index, (_character, node) in enumerate(array.nodes):
+            if not node.children:
+                continue
+            child_array = Array(list(node.children.items()))
+            child_array.address = offset
+            offset += array_size(child_array.nodes)
+            arrays.append(child_array)
+            array.child_arrays[node_index] = child_array
+
+    body = bytearray(offset)
+    for array in arrays:
+        pos = array.address
+        count = len(array.nodes)
+        if count < 0x80:
+            body[pos] = count
+            pos += 1
+        else:
+            body[pos : pos + 2] = (0x8000 | count).to_bytes(2, "big")
+            pos += 2
+        for node_index, (character, node) in enumerate(array.nodes):
+            flags = (0x10 if node.terminal else 0) | (
+                0xC0 if node.children else 0
+            )
+            body[pos] = flags
+            pos += 1
+            encoded_char = _dictionary_char_bytes(character)
+            body[pos : pos + len(encoded_char)] = encoded_char
+            pos += len(encoded_char)
+            if node.terminal:
+                body[pos] = 100
+                pos += 1
+            if node.children:
+                child_address = array.child_arrays[node_index].address
+                relative = child_address - pos
+                assert 0 <= relative < 1 << 24
+                body[pos : pos + 3] = relative.to_bytes(3, "big")
+                pos += 3
+
+    def header_string(value: str) -> bytes:
+        return (
+            b"".join(_dictionary_char_bytes(character) for character in value)
+            + b"\x1f"
+        )
+
+    attributes = b"".join(
+        header_string(key) + header_string(value)
+        for key, value in (
+            ("dictionary", "test"),
+            ("locale", "en_US"),
+            ("version", "1"),
+        )
+    )
+    header_size = 12 + len(attributes)
+    header = struct.pack(">IHHI", 0x9BC13AFE, 202, 0, header_size)
+    path.write_bytes(header + attributes + bytes(body))
+    return path
+
+
+def test_dictionary_reader_reads_tiny_v202_dictionary(tmp_path):
+    path = make_dictionary(
+        tmp_path / "tiny.dict",
+        ["the", "Because", "hello", "world", "don't", "café"],
+    )
+    assert bench_log.load_dictionary(path) == frozenset(
+        {"the", "because", "hello", "world", "don't", "café"}
+    )
+
+
+def test_dictionary_reader_finds_common_words_in_heliboard_dictionary():
+    path = (
+        Path.home()
+        / "github"
+        / "HeliBoard"
+        / "app"
+        / "src"
+        / "main"
+        / "assets"
+        / "dicts"
+        / "main_en-US.dict"
+    )
+    if not path.is_file():
+        pytest.skip("HeliBoard's main_en-US.dict is not present")
+    words = bench_log.load_dictionary(path)
+    assert "the" in words
+    assert "because" in words
+
+
+def test_known_words_keep_typed_unknown_use_model_and_report(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Dictionary "the" matches "THE" ignoring case.
+            (1_000, "en-US", "THE", "THE", "a ", ["THE", "the"], -1),
+            # Dictionary word "Hello" is lowercased by the reader.
+            (2_000, "en-US", "hello", "hello", "b ", ["hello"], -1),
+            # First time this custom word is seen, so it is unknown.
+            (3_000, "en-US", "florp", "florp", "c ", ["florp"], -1),
+            # Committed earlier with used_index -1, so known even in upper case.
+            (4_000, "en-US", "FLORP", "FLORP", "d ", ["FLORP"], -1),
+            # Not a dictionary word and not committed earlier: use the model.
+            (5_000, "en-US", "wrold", "world", "e ", ["wrold", "world"], 1),
+        ],
+        letters=[
+            *word_letters(500, "THE"),
+            *word_letters(1_500, "hello"),
+            *word_letters(2_500, "florp"),
+            *word_letters(3_500, "FLORP"),
+            *word_letters(4_500, "wrold"),
+        ],
+    )
+    raw_by_context = {
+        "a ": ["teh", "the"],
+        "b ": ["helo", "hello"],
+        "c ": ["flop", "florp"],
+        "d ": ["flop", "florp"],
+        "e ": ["world", "word"],
+    }
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_by_context[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    dictionary = make_dictionary(
+        tmp_path / "tiny.dict", ["the", "Hello"]
+    )
+
+    result = bench_log.run_bench(path, model, dictionary_path=dictionary)
+    known = result.tally.known_groups[bench_log.GROUP_KNOWN]
+    unknown = result.tally.known_groups[bench_log.GROUP_UNKNOWN]
+    total = result.tally.known_total
+    assert (known.words, known.heliboard_right, known.model_top1) == (3, 3, 3)
+    assert (known.model_top3, known.fixes, known.breaks) == (3, 0, 0)
+    assert (unknown.words, unknown.heliboard_words, unknown.heliboard_right) == (
+        2,
+        2,
+        1,
+    )
+    assert (unknown.model_top1, unknown.model_top3) == (1, 1)
+    assert (unknown.fixes, unknown.breaks) == (1, 1)
+    assert (total.words, total.heliboard_right, total.model_top1) == (5, 4, 4)
+    assert (total.model_top3, total.fixes, total.breaks) == (4, 1, 1)
+
+    report = bench_log.format_report(result)
+    assert "Gated model by typed-word knowledge:" in report
+    assert "Gated model top 1 right" in report
+    known_line = next(
+        line
+        for line in report.splitlines()
+        if line.startswith(bench_log.GROUP_KNOWN)
+    )
+    unknown_line = next(
+        line
+        for line in report.splitlines()
+        if line.startswith(bench_log.GROUP_UNKNOWN)
+    )
+    total_line = next(
+        line for line in report.splitlines() if line.startswith("gated model total")
+    )
+    assert known_line.split() == [
+        "known",
+        "typed",
+        "word",
+        "3",
+        "3/3",
+        "(100.0%)",
+        "3/3",
+        "(100.0%)",
+        "3/3",
+        "(100.0%)",
+        "0",
+        "0",
+    ]
+    assert unknown_line.split() == [
+        "unknown",
+        "typed",
+        "word",
+        "2",
+        "1/2",
+        "(50.0%)",
+        "1/2",
+        "(50.0%)",
+        "1/2",
+        "(50.0%)",
+        "1",
+        "1",
+    ]
+    assert total_line.split() == [
+        "gated",
+        "model",
+        "total",
+        "5",
+        "4/5",
+        "(80.0%)",
+        "4/5",
+        "(80.0%)",
+        "4/5",
+        "(80.0%)",
+        "1",
+        "1",
+    ]
+
+    without = bench_log.run_bench(path, model)
+    assert "Gated model" not in bench_log.format_report(without)
+
+
+def test_undo_restored_word_becomes_known_from_the_undo_onward(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Typed word restored by a later undo: unknown when this commit is scored.
+            (1_000, "en-US", "teh", "the", "a ", ["teh", "the"], 1),
+            # Same word after the undo: known, so the gated model keeps it.
+            (2_000, "en-US", "teh", "the", "b ", ["teh", "the"], 1),
+        ],
+        letters=[*word_letters(500, "teh"), *word_letters(1_500, "teh")],
+        autocorrections=[(1_050, "teh", "the"), (2_050, "teh", "the")],
+        undos=[
+            (1_500, "the", "TEH"),
+            (2_500, "the", "teh"),
+        ],
+    )
+    raw_by_context = {
+        "a ": ["the", "tea"],
+        "b ": ["the", "tea"],
+    }
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_by_context[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    dictionary = make_dictionary(tmp_path / "tiny.dict", ["zzz"])
+
+    result = bench_log.run_bench(path, model, dictionary_path=dictionary)
+    known = result.tally.known_groups[bench_log.GROUP_KNOWN]
+    unknown = result.tally.known_groups[bench_log.GROUP_UNKNOWN]
+    assert (known.words, known.model_top1, known.model_top3) == (1, 1, 1)
+    assert (unknown.words, unknown.model_top1, unknown.model_top3) == (1, 0, 0)
+
+
+def test_autocorrected_commit_does_not_make_its_correction_known(
+    tmp_path, monkeypatch
+):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # A space autocorrection logs used_index -1 but changed the word.
+            (1_000, "en-US", "teh", "the", "a ", ["teh", "the"], -1),
+            # "the" was autocorrected earlier, so it is still unknown here.
+            (2_000, "en-US", "the", "the", "b ", ["the"], -1),
+        ],
+        letters=[*word_letters(500, "teh"), *word_letters(1_500, "the")],
+        autocorrections=[(1_050, "teh", "the")],
+    )
+    raw_by_context = {
+        "a ": ["the", "tea"],
+        "b ": ["other", "the"],
+    }
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_by_context[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    dictionary = make_dictionary(tmp_path / "tiny.dict", ["zzz"])
+
+    data = bench_log.load_log(path)
+    dictionary_words = bench_log.load_dictionary(dictionary)
+    assert bench_log.known_typed_words(data.commits, dictionary_words) == {
+        1: False,
+        2: False,
+    }
+    result = bench_log.run_bench(path, model, dictionary_path=dictionary)
+    known = result.tally.known_groups[bench_log.GROUP_KNOWN]
+    unknown = result.tally.known_groups[bench_log.GROUP_UNKNOWN]
+    assert known.words == 0
+    assert (unknown.words, unknown.model_top1, unknown.model_top3) == (2, 1, 1)
+
+
+def test_non_english_commit_does_not_make_typed_word_known_for_english(
+    tmp_path, monkeypatch
+):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # German typed-and-kept word must not teach English the word.
+            (1_000, "de-DE", "florp", "florp", "a ", ["florp"], -1),
+            (2_000, "en-US", "florp", "florp", "b ", ["florp"], -1),
+        ],
+        letters=word_letters(1_500, "florp"),
+    )
+    raw_by_context = {"b ": ["other", "florp"]}
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_by_context[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    dictionary = make_dictionary(tmp_path / "tiny.dict", ["zzz"])
+
+    data = bench_log.load_log(path)
+    dictionary_words = bench_log.load_dictionary(dictionary)
+    assert bench_log.known_typed_words(data.commits, dictionary_words) == {
+        1: False,
+        2: False,
+    }
+    result = bench_log.run_bench(path, model, dictionary_path=dictionary)
+    known = result.tally.known_groups[bench_log.GROUP_KNOWN]
+    unknown = result.tally.known_groups[bench_log.GROUP_UNKNOWN]
+    assert known.words == 0
+    assert (unknown.words, unknown.model_top1, unknown.model_top3) == (1, 0, 0)
+
+
+def test_gated_top3_starts_with_gated_word_dedupes_and_cuts_to_three():
+    tally = bench_log.Tally()
+    # Known typed word is absent from the model's guesses, but is gated top 1.
+    tally.add(
+        _typed_case("teh", "teh", heliboard_space="teh", known=True),
+        ["the", "tea", "ten"],
+    )
+    # A duplicate of the gated word must not push another word out of the top 3.
+    tally.add(
+        _typed_case("dup", "two", heliboard_space="dup", known=True),
+        ["dup", "one", "two"],
+    )
+    # The fourth unique word is outside the gated top 3.
+    tally.add(
+        _typed_case("dup", "three", heliboard_space="dup", known=True),
+        ["dup", "one", "two", "three"],
+    )
+    known = tally.known_groups[bench_log.GROUP_KNOWN]
+    assert known.model_top1 == 1
+    assert known.model_top3 == 2
