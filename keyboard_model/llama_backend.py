@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import shutil
+import string
 import subprocess
 import tempfile
 from pathlib import Path
@@ -32,6 +33,8 @@ from .evaluate import Prompt, WordSearch
 LETTERS_NAME = "letter-embeddings.f32"
 LETTERS_INFO_NAME = "letter-embeddings.json"
 _SOURCE = Path(__file__).with_name("llama_taps.c")
+TOKEN_ATTR_UNKNOWN = 1 << 0
+TOKEN_ATTR_CONTROL = 1 << 3
 
 
 def write_letter_embeddings(state: dict[str, torch.Tensor], letter_token_ids: Sequence[int], directory: Path) -> Path:
@@ -212,6 +215,20 @@ class LlamaRunner:
             ctypes.c_int,
         ]
         lib.kb_tokenize.restype = ctypes.c_int
+        for name in ("kb_bos_token", "kb_eos_token", "kb_pad_token"):
+            getattr(lib, name).argtypes = [ctypes.c_void_p]
+            getattr(lib, name).restype = ctypes.c_int
+        lib.kb_token_attr.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.kb_token_attr.restype = ctypes.c_int
+        lib.kb_token_text.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.kb_token_text.restype = ctypes.c_char_p
+        lib.kb_token_to_piece.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+        ]
+        lib.kb_token_to_piece.restype = ctypes.c_int
         lib.kb_close.argtypes = [ctypes.c_void_p]
         self._lib = lib
         threads = threads or min(8, os.cpu_count() or 1)
@@ -319,6 +336,144 @@ class LlamaRunner:
             if needed <= capacity:
                 raise RuntimeError(f"llama.cpp could not tokenize text: status {count}")
             capacity = needed + 16
+
+    def bos_token(self) -> int:
+        self._check_open()
+        return int(self._lib.kb_bos_token(self._handle))
+
+    def eos_token(self) -> int:
+        self._check_open()
+        return int(self._lib.kb_eos_token(self._handle))
+
+    def pad_token(self) -> int:
+        self._check_open()
+        return int(self._lib.kb_pad_token(self._handle))
+
+    def token_attr(self, token: int) -> int:
+        self._check_open()
+        return int(self._lib.kb_token_attr(self._handle, int(token)))
+
+    def token_text(self, token: int) -> str:
+        self._check_open()
+        raw = self._lib.kb_token_text(self._handle, int(token))
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
+    def token_piece(self, token: int) -> bytes:
+        """The bytes ``llama_token_to_piece`` gives one token, as the app decodes."""
+        self._check_open()
+        capacity = 64
+        while True:
+            buffer = ctypes.create_string_buffer(capacity)
+            count = self._lib.kb_token_to_piece(
+                self._handle, int(token), buffer, capacity
+            )
+            if count >= 0:
+                return buffer.raw[:count]
+            capacity = -count + 16
+
+
+class _GgufVocabProcessor:
+    """The piece/control methods ``WordSearch._init_search`` asks a processor for."""
+
+    def __init__(self, texts: Sequence[str], attrs: Sequence[int]) -> None:
+        self._texts = texts
+        self._attrs = attrs
+
+    def get_piece_size(self) -> int:
+        return len(self._texts)
+
+    def id_to_piece(self, token_id: int) -> str:
+        return self._texts[int(token_id)]
+
+    def is_control(self, token_id: int) -> bool:
+        return bool(self._attrs[int(token_id)] & TOKEN_ATTR_CONTROL)
+
+    def is_unknown(self, token_id: int) -> bool:
+        return bool(self._attrs[int(token_id)] & TOKEN_ATTR_UNKNOWN)
+
+
+class GgufTokenizer:
+    """A ``TokenizerInfo``-shaped view of the vocabulary stored in a GGUF.
+
+    ``bench_log`` gets only an exported SQLite log and a GGUF path, so it
+    reads the pieces, special tokens and tokenization through llama.cpp
+    instead of a SentencePiece file next to the run.  ``decode`` concatenates
+    the same ``llama_token_to_piece`` bytes the app's word search uses.
+    """
+
+    def __init__(
+        self,
+        runner: LlamaRunner,
+        letter_token_ids: Sequence[int] | None = None,
+    ) -> None:
+        self.runner = runner
+        self.vocab_size = runner.n_vocab
+        texts = tuple(runner.token_text(index) for index in range(self.vocab_size))
+        attrs = tuple(runner.token_attr(index) for index in range(self.vocab_size))
+        self._texts = texts
+        self.processor = _GgufVocabProcessor(texts, attrs)
+        self.bos_id = runner.bos_token()
+        self.eos_id = runner.eos_token()
+        self.unk_id = next(
+            (
+                index
+                for index, attr in enumerate(attrs)
+                if attr & TOKEN_ATTR_UNKNOWN
+            ),
+            -1,
+        )
+        pad = runner.pad_token()
+        self.pad_id = (
+            pad
+            if 0 <= pad < self.vocab_size
+            else (self.unk_id if self.unk_id >= 0 else 0)
+        )
+        self.typed_start_id = self._find("<typed_start>")
+        self.typed_end_id = self._find("<typed_end>")
+        if (
+            not 0 <= self.bos_id < self.vocab_size
+            or not 0 <= self.eos_id < self.vocab_size
+        ):
+            raise ValueError("GGUF vocabulary has no BOS or EOS token")
+        if self.typed_start_id < 0 or self.typed_end_id < 0:
+            raise ValueError("GGUF vocabulary has no <typed_start> or <typed_end>")
+        if letter_token_ids is None:
+            found: dict[str, int] = {}
+            for index, text in enumerate(texts):
+                if len(text) == 1 and "a" <= text <= "z":
+                    found.setdefault(text, index)
+            missing = "".join(char for char in string.ascii_lowercase if char not in found)
+            if missing:
+                raise ValueError(f"GGUF vocabulary has no bare letter pieces for {missing!r}")
+            letter_token_ids = tuple(found[char] for char in string.ascii_lowercase)
+        self.letter_token_ids = tuple(int(value) for value in letter_token_ids)
+        if len(self.letter_token_ids) != 26 or len(set(self.letter_token_ids)) != 26:
+            raise ValueError("expected 26 distinct letter token ids")
+        for index, token_id in enumerate(self.letter_token_ids):
+            expected = chr(ord("a") + index)
+            if not 0 <= token_id < self.vocab_size:
+                raise ValueError(f"letter token id {token_id} is outside the vocabulary")
+            if texts[token_id] != expected:
+                raise ValueError(
+                    f"letter token id {token_id} is {texts[token_id]!r}, not {expected!r}"
+                )
+        self.word_initial_ids = frozenset(
+            index for index, text in enumerate(texts) if text.startswith("▁")
+        )
+
+    def _find(self, piece: str) -> int:
+        for index, text in enumerate(self._texts):
+            if text == piece:
+                return index
+        return -1
+
+    def encode(self, text: str) -> list[int]:
+        return self.runner.tokenize(text)
+
+    def decode(self, ids: Sequence[int]) -> str:
+        return b"".join(
+            self.runner.token_piece(int(value)) for value in ids
+        ).decode("utf-8", errors="replace")
 
 
 class LlamaWordSearch(WordSearch):

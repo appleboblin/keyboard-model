@@ -72,6 +72,28 @@ kb_model * kb_open(const char * path, int n_ctx, int n_threads) {
 int kb_n_embd(const kb_model * kb) { return kb->n_embd; }
 int kb_n_vocab(const kb_model * kb) { return kb->n_vocab; }
 
+// Vocabulary metadata the Python word search needs from the GGUF itself, so
+// scoring a log needs no SentencePiece file next to the model.
+int kb_bos_token(const kb_model * kb) {
+    return llama_vocab_bos(llama_model_get_vocab(kb->model));
+}
+int kb_eos_token(const kb_model * kb) {
+    return llama_vocab_eos(llama_model_get_vocab(kb->model));
+}
+int kb_pad_token(const kb_model * kb) {
+    return llama_vocab_pad(llama_model_get_vocab(kb->model));
+}
+int kb_token_attr(const kb_model * kb, int token) {
+    return (int) llama_vocab_get_attr(llama_model_get_vocab(kb->model), token);
+}
+const char * kb_token_text(const kb_model * kb, int token) {
+    return llama_vocab_get_text(llama_model_get_vocab(kb->model), token);
+}
+int kb_token_to_piece(const kb_model * kb, int token, char * buffer, int capacity) {
+    return llama_token_to_piece(
+        llama_model_get_vocab(kb->model), token, buffer, capacity, 0, false);
+}
+
 // Which backend this llama.cpp build registers for accelerated maths:
 // "blas" for a BLAS build, "cpu" for the CPU-only build the phone uses.
 const char * kb_backend_name(void) {

@@ -96,6 +96,16 @@ Training uses bfloat16. On the RX 7900 XTX with PyTorch 2.14, ROCm's memory-effi
 
 The evaluation scores a run on 1,000 words from its own held-out documents (default). It reports how often the right word is the first suggestion or in the first three, for the next word with no taps; for the whole word tapped at each sloppiness level; and for only the first half of the word tapped. Suggestions are whole words from a small beam search, and matching ignores case because taps carry none. It also times the run's GGUF with `llama-bench` on this machine's CPU, as a 40-token prompt plus a 3-piece word; that compares models, it isn't a phone measurement. llama.cpp is timed with batches of 16 tokens.
 
+### Comparing with HeliBoard on a typing log
+
+`bench_log` reads the SQLite file exported from HeliBoard's opt-in typing log and prints totals comparing the model's top words with HeliBoard's space (the autocorrection logged just after the commit, or the typed word when committed as typed; a word picked from the strip counts as a miss), split by whether the typed word was already right. A commit's taps are the last letter rows before it that spell the typed word. By default it prints only counts and percentages; the log and any `--examples FILE` stay in `~/keyboard-model-private/`. HeliBoard's counts can be limited to commits before a time with `--heliboard-before` (the first model build was installed on 2026-12-16); the model is scored on every record through the GGUF and `llama_backend`, with ModelDictionary's sentence-case lowercasing and Suggest's case-insensitive deduplication. HeliBoard's dictionary-based known-word filter is not applied. The report also notes that the log keeps 20 context characters while the phone feeds up to 32 tokens, and that backspaced-and-retyped words are skipped because the log has no delete rows.
+
+```sh
+python -m keyboard_model.bench_log typing_log.db \
+  --model runs/full-6h/gguf/model-q6_k.gguf \
+  --heliboard-before 2026-12-16
+```
+
 The dev shell builds llama.cpp CPU-only (`blasSupport = false`), the path the phone runs, so the evaluation and reference-case scores come from a CPU-only build. The golden reference file records which build scored it in `llama_backend` (`cpu`, or `blas` for a BLAS build).
 
 ### Learning from a bigger model

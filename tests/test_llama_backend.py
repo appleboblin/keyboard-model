@@ -26,6 +26,7 @@ pytestmark = pytest.mark.skipif(
 from keyboard_model.llama_backend import (  # noqa: E402
     LETTERS_INFO_NAME,
     LETTERS_NAME,
+    GgufTokenizer,
     LlamaRunner,
     LlamaWordSearch,
     load_letter_embeddings,
@@ -251,3 +252,112 @@ def test_the_runner_leaves_the_process_openmp_limit_as_it_found_it(exported):
     one = LlamaRunner(run / "gguf" / "model-f16.gguf", n_ctx=64, threads=1)
     one.logits([1, 2, 3])
     assert gomp.omp_get_max_threads() == 3
+
+
+def test_gguf_tokenizer_matches_the_exported_runs_tokenizer(exported, loaded):
+    run, _ = exported
+    gguf = run / "gguf" / "model-f16.gguf"
+    runner = LlamaRunner(gguf, n_ctx=64, threads=1)
+    try:
+        tokenizer = GgufTokenizer(runner, loaded.tokenizer.letter_token_ids)
+        assert tokenizer.bos_id == loaded.tokenizer.bos_id
+        assert tokenizer.eos_id == loaded.tokenizer.eos_id
+        assert tokenizer.pad_id == loaded.tokenizer.pad_id
+        assert tokenizer.typed_start_id == loaded.tokenizer.typed_start_id
+        assert tokenizer.typed_end_id == loaded.tokenizer.typed_end_id
+        assert tokenizer.letter_token_ids == loaded.tokenizer.letter_token_ids
+        assert tokenizer.processor.get_piece_size() == loaded.tokenizer.vocab_size
+        for token_id in range(loaded.tokenizer.vocab_size):
+            assert tokenizer.processor.id_to_piece(token_id) == loaded.tokenizer.processor.id_to_piece(token_id)
+        for text in ("", "the quick brown fox", "hello\nworld", "🇬🇧"):
+            ids = loaded.tokenizer.encode(text)
+            assert runner.tokenize(text) == ids
+            assert tokenizer.decode(ids).strip() == loaded.tokenizer.decode(ids).strip()
+        # The same masks and words as the SentencePiece view of the same model.
+        letters = load_letter_embeddings(gguf.parent, tokenizer.letter_token_ids)
+        search = LlamaWordSearch(runner, tokenizer, letters)
+        torch_search = WordSearch(loaded.model.float(), loaded.tokenizer, torch.device("cpu"), bfloat16=False)
+        assert torch.equal(search.start_mask, torch_search.start_mask)
+        assert torch.equal(search.continue_mask, torch_search.continue_mask)
+        prompts = [
+            make_prompt(tokenizer, loaded.examples.context(int(word)))
+            for word in loaded.examples.val_next_pool[:2]
+        ]
+        expected = [
+            make_prompt(loaded.tokenizer, loaded.examples.context(int(word)))
+            for word in loaded.examples.val_next_pool[:2]
+        ]
+        assert search.words(prompts) == torch_search.words(expected)
+    finally:
+        runner.close()
+
+
+def test_bench_log_scores_a_synthetic_log_through_the_q6_k_gguf(
+    exported, loaded, tmp_path, capsys
+):
+    from keyboard_model import bench_log
+    from test_bench_log import make_log, word_letters
+
+    run, _ = exported
+    gguf = run / "gguf" / "model-q6_k.gguf"
+    database = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "teh", "the", "I saw ", ["teh", "the"], 1),
+            (2_000, "en-US", "helo", "hello", "the ", ["helo", "hello"], 1),
+            (3_000, "en-US", "", "world", "hello ", ["world"], 0),
+        ],
+        letters=[
+            *word_letters(500, "teh"),
+            *word_letters(1_600, "helo"),
+            (4_000, "q", 0.0, 0.0),
+        ],
+        undos=[(1_500, "the", "teh")],
+        autocorrections=[(1_010, "teh", "the")],
+    )
+    examples = tmp_path / "examples.jsonl"
+    assert bench_log.main(
+        [
+            str(database),
+            "--model",
+            str(gguf),
+            "--heliboard-before",
+            "1500",
+            "--threads",
+            "1",
+            "--examples",
+            str(examples),
+        ]
+    ) == 0
+    out = capsys.readouterr().out
+    assert "English commits with taps: 2 (typed word already right: 1, typed word differs: 1)" in out
+    assert (
+        "Skipped: 1 English commits with no taps, 0 commits where taps don't "
+        "match the typed word, 1 uncommitted letter rows, 0 non-English commits"
+        in out
+    )
+    assert "HeliBoard's space counted on 1 of 2 words" in out
+    assert "model counted on all 2" in out
+    assert "Model search:" in out
+    # The default output says only totals, never a word or context from the log.
+    for private in ("teh", "hello", "I saw", "world"):
+        assert private not in out
+    entries = [json.loads(line) for line in examples.read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 2
+    assert entries[0]["typed"] == "teh"
+    assert entries[0]["right"] == "teh"
+    assert entries[0]["heliboard_space"] == "the"
+    assert entries[0]["heliboard_picked_from_strip"] is False
+    assert entries[1]["typed"] == "helo"
+    assert entries[1]["right"] == "hello"
+    assert entries[1]["heliboard_space"] is None
+    assert entries[1]["heliboard_picked_from_strip"] is True
+    for entry in entries:
+        top = entry["model_top3"]
+        assert len(top) <= 3
+        assert entry["model_top1_right"] == (
+            bool(top) and top[0].lower() == entry["right"].lower()
+        )
+        assert entry["model_top3_right"] == any(
+            word.lower() == entry["right"].lower() for word in top
+        )

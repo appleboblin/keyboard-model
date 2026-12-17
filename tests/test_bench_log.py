@@ -1,0 +1,596 @@
+"""Tests for the HeliBoard typing-log comparison benchmark (#46)."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from keyboard_model import bench_log
+from keyboard_model.taps import blend, load_layout
+
+ROOT = Path(__file__).resolve().parents[1]
+LAYOUT = load_layout(ROOT / "configs" / "layouts" / "qwerty.toml")
+
+SCHEMA = """
+CREATE TABLE commits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ms INTEGER NOT NULL,
+    language TEXT NOT NULL,
+    typed_text TEXT NOT NULL,
+    committed_text TEXT NOT NULL,
+    context_before TEXT NOT NULL,
+    offered TEXT NOT NULL,
+    used_index INTEGER NOT NULL
+);
+CREATE TABLE letters (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ms INTEGER NOT NULL,
+    letter TEXT NOT NULL,
+    x_offset REAL NOT NULL,
+    y_offset REAL NOT NULL
+);
+CREATE TABLE autocorrections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ms INTEGER NOT NULL,
+    typed_text TEXT NOT NULL,
+    corrected_text TEXT NOT NULL
+);
+CREATE TABLE undos (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ms INTEGER NOT NULL,
+    corrected_text TEXT NOT NULL,
+    restored_text TEXT NOT NULL
+);
+CREATE TABLE zhuyin_picks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ms INTEGER NOT NULL,
+    reading TEXT NOT NULL,
+    candidates TEXT NOT NULL,
+    picked_index INTEGER NOT NULL,
+    picked_text TEXT NOT NULL,
+    partial INTEGER NOT NULL
+);
+"""
+
+
+def make_log(
+    path: Path,
+    *,
+    commits: list[tuple],
+    letters: list[tuple],
+    undos: list[tuple] = (),
+    autocorrections: list[tuple] = (),
+) -> Path:
+    """Write a small synthetic log with HeliBoard's exported schema."""
+    db = sqlite3.connect(path)
+    try:
+        db.executescript(SCHEMA)
+        for time_ms, language, typed, committed, context, offered, used in commits:
+            db.execute(
+                "INSERT INTO commits (time_ms, language, typed_text, committed_text, "
+                "context_before, offered, used_index) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (time_ms, language, typed, committed, context, json.dumps(offered), used),
+            )
+        for time_ms, letter, x, y in letters:
+            db.execute(
+                "INSERT INTO letters (time_ms, letter, x_offset, y_offset) "
+                "VALUES (?, ?, ?, ?)",
+                (time_ms, letter, x, y),
+            )
+        for time_ms, typed, corrected in autocorrections:
+            db.execute(
+                "INSERT INTO autocorrections (time_ms, typed_text, corrected_text) "
+                "VALUES (?, ?, ?)",
+                (time_ms, typed, corrected),
+            )
+        for time_ms, corrected, restored in undos:
+            db.execute(
+                "INSERT INTO undos (time_ms, corrected_text, restored_text) "
+                "VALUES (?, ?, ?)",
+                (time_ms, corrected, restored),
+            )
+        db.commit()
+    finally:
+        db.close()
+    return path
+
+
+def word_letters(time_ms: int, word: str, offset_ms: int = 10) -> list[tuple]:
+    return [
+        (time_ms + index * offset_ms, letter, 0.0, 0.0)
+        for index, letter in enumerate(word)
+    ]
+
+
+def test_skip_rules_ignore_search_boxes_no_tap_commits_and_other_languages(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "hellp", "hello", "", ["hellp", "hello"], 1),
+            # A tapped suggestion with nothing typed: no taps since the commit above.
+            (2_000, "en-US", "", "world", "hello ", ["world"], 0),
+            # Non-English commit: skipped.
+            (3_000, "zh-Hant", "", "你好", "", ["你好"], 0),
+            (4_000, "en-GB", "wrold", "world", "hello ", ["wrold", "world"], 1),
+        ],
+        letters=[
+            *word_letters(500, "hellp"),
+            # Letters after the zh-Hant commit belong to the next English commit.
+            *word_letters(3_200, "wrold"),
+            # Letters tapped after the last commit (a search box with no commit).
+            (5_000, "q", 0.0, 0.0),
+            (5_100, "w", 0.0, 0.0),
+            (5_200, "e", 0.0, 0.0),
+        ],
+        undos=[],
+        autocorrections=[(1_050, "hellp", "hello")],
+    )
+    data = bench_log.load_log(path)
+    assert len(data.commits) == 4
+    assert len(data.letters) == 13
+
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+
+    assert [case.commit.typed_text for case in cases] == ["hellp", "wrold"]
+    assert skipped.non_english_commits == 1
+    assert skipped.english_no_taps == 1
+    assert skipped.taps_mismatch == 0
+    assert skipped.uncommitted_letter_rows == 3
+    assert len(cases[0].taps) == 5
+    assert cases[1].taps  # letters at 500.. were consumed by the first commit
+
+
+def test_undo_makes_the_restored_word_right(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "teh", "the", "I saw ", ["teh", "the"], 1),
+            (2_000, "en-US", "teh", "the", "I saw ", ["teh", "the"], 1),
+            (3_000, "en-US", "helo", "hello", "the ", ["helo", "helo"], 0),
+        ],
+        letters=[
+            *word_letters(500, "teh"),
+            *word_letters(1_500, "teh"),
+            *word_letters(2_500, "helo"),
+        ],
+        autocorrections=[(1_050, "teh", "the"), (2_050, "teh", "the"), (3_050, "helo", "hello")],
+        undos=[(1_500, "the", "teh")],
+    )
+    data = bench_log.load_log(path)
+    rights = bench_log.right_words(data.commits, data.undos)
+    assert rights[1] == "teh"
+    assert rights[2] == "the"
+    assert rights[3] == "hello"
+
+    cases, _ = bench_log.build_cases(data, LAYOUT)
+    right = {case.commit.id: case.right for case in cases}
+    assert right == {1: "teh", 2: "the", 3: "hello"}
+
+    tally = bench_log.Tally()
+    guesses = {
+        1: ["the", "teh"],  # top wrong; top-3 right
+        2: ["teh", "the"],  # top wrong; top-3 right, breaks HeliBoard
+        3: ["hello", "helo"],  # top right, fixes HeliBoard
+    }
+    for case in cases:
+        tally.add(case, guesses[case.commit.id])
+    # Commit 1 was undone, so the typed word "teh" is already right.
+    right_group = tally.groups[bench_log.GROUP_RIGHT]
+    differs = tally.groups[bench_log.GROUP_DIFFERS]
+    assert right_group.words == 1
+    assert right_group.heliboard_right == 0
+    assert right_group.model_top1 == 0
+    assert right_group.model_top3 == 1
+    assert differs.words == 2
+    assert differs.heliboard_words == 2
+    assert differs.heliboard_right == 2
+    assert differs.model_top1 == 1
+    assert differs.model_top3 == 2
+    assert tally.total.fixes == 0  # commit 3 autocorrected hello was right
+    assert tally.total.breaks == 1  # commit 2: space would commit "the"
+
+
+def test_date_split_counts_heliboard_only_before_cutoff_and_model_everywhere(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Before cutoff: typed already right; HeliBoard right, model wrong -> break.
+            (1_000, "en-US", "the", "the", "", ["the", "the"], -1),
+            # Before cutoff: typed differs; HeliBoard wrong, model top-1 right -> fix.
+            (2_000, "en-US", "wrold", "world", "the ", ["wrold", "word", "world"], 2),
+            # Exactly at cutoff: not before, so HeliBoard does not count it.
+            (3_000, "en-US", "mispell", "misspell", "world ", ["mispell", "misspell"], 1),
+            # After cutoff: model still scored.
+            (4_000, "en-US", "recieve", "receive", "misspell ", ["recieve", "receive"], 1),
+        ],
+        letters=[
+            *word_letters(500, "the"),
+            *word_letters(1_500, "wrold"),
+            *word_letters(2_500, "mispell"),
+            *word_letters(3_500, "recieve"),
+        ],
+    )
+    data = bench_log.load_log(path)
+    cases, _ = bench_log.build_cases(data, LAYOUT)
+    tally = bench_log.Tally(heliboard_before=3_000)
+    guesses = {
+        "the": ["teh", "the"],
+        "world": ["world", "word"],
+        "misspell": ["mispell", "misspell"],
+        "receive": ["receive", "recieve"],
+    }
+    for case in cases:
+        tally.add(case, guesses[case.right])
+
+    right_group = tally.groups[bench_log.GROUP_RIGHT]
+    differs = tally.groups[bench_log.GROUP_DIFFERS]
+    assert right_group.words == 1
+    assert right_group.heliboard_words == 1
+    assert right_group.heliboard_right == 1
+    assert right_group.model_top1 == 0
+    assert right_group.breaks == 1
+    assert differs.words == 3
+    # Only the first "wrold" record is before the cutoff for HeliBoard.
+    assert differs.heliboard_words == 1
+    assert differs.heliboard_right == 0
+    assert differs.model_top1 == 2
+    assert differs.model_top3 == 3
+    assert tally.total.heliboard_words == 2
+    assert tally.total.heliboard_right == 1
+    assert tally.total.model_top1 == 2
+    assert tally.total.model_top3 == 4
+    assert tally.total.fixes == 1
+    assert tally.total.breaks == 1
+
+    report = bench_log.format_report(
+        bench_log.BenchResult(
+            tally=tally,
+            skipped=bench_log.SkipCounts(),
+            heliboard_before=3_000,
+            elapsed_seconds=0.2,
+            searches=4,
+        )
+    )
+    assert "typed word already right: 1" in report
+    assert "HeliBoard's space right" in report
+    assert "HeliBoard's space counted on 2 of 4 words" in report
+    assert "Words picked from the strip: 1 of 2" in report
+    assert "model counted on all 4" in report
+    assert "1/2 (50.0%)" in report
+    assert "2/4 (50.0%)" in report
+    assert "4/4 (100.0%)" in report
+    assert "50.00 ms/word" in report
+
+
+def test_tap_mapping_matches_the_app_layout():
+    # Centres recorded in QwertyTapBlend.kt for the app's layout.
+    published = {
+        "q": (0.5, 0.5),
+        "a": (1.0, 1.5),
+        "f": (4.0, 1.5),
+        "g": (5.0, 1.5),
+        "m": (8.0, 2.5),
+    }
+    for letter, (x, y) in published.items():
+        assert LAYOUT.by_label[letter].x == pytest.approx(x)
+        assert LAYOUT.by_label[letter].y == pytest.approx(y)
+        assert bench_log.map_tap(letter, 0.0, 0.0, LAYOUT) == pytest.approx((x, y))
+
+    for letter in "abcdefghijklmnopqrstuvwxyz":
+        key = LAYOUT.by_label[letter]
+        assert bench_log.map_tap(letter, 0.0, 0.0, LAYOUT) == (key.x, key.y)
+        # Shifted/capital letters map to the same lowercase key centre.
+        assert bench_log.map_tap(letter.upper(), 0.0, 0.0, LAYOUT) == (key.x, key.y)
+
+    # Half a key right of f is (4.5, 1.5), equidistant from f and g.
+    x, y = bench_log.map_tap("f", 0.5, 0.0, LAYOUT)
+    assert (x, y) == pytest.approx((4.5, 1.5))
+    entries = blend(x, y, LAYOUT)
+    assert [entry.letter for entry in entries[:2]] == ["f", "g"]
+    assert entries[0].weight == pytest.approx(entries[1].weight)
+
+    # Offsets in key widths and heights add to the key centre, as in the app.
+    assert bench_log.map_tap("f", -0.3, 0.2, LAYOUT) == pytest.approx((3.7, 1.7))
+    # EnglishTapMappingTest's 0.3-right, 0.2-up tap of f maps to (4.3, 1.3).
+    assert bench_log.map_tap("f", 0.3, -0.2, LAYOUT) == pytest.approx((4.3, 1.3))
+    # QwertyTapBlendTest's blend at (4.3, 1.5): f, g, t, c with these weights.
+    entries = blend(*bench_log.map_tap("f", 0.3, 0.0, LAYOUT), LAYOUT)
+    assert [entry.letter for entry in entries] == ["f", "g", "t", "c"]
+    assert [entry.weight for entry in entries] == pytest.approx(
+        [0.41238125, 0.27642742, 0.15948474, 0.15170658], abs=1e-6
+    )
+
+
+def test_map_letters_caps_taps_and_stops_at_a_non_letter():
+    letters = [
+        bench_log.LogLetter(index, index, "f", 0.0, 0.0)
+        for index in range(bench_log.MAX_TAPS + 5)
+    ]
+    assert len(bench_log.map_letters(letters, LAYOUT)) == bench_log.MAX_TAPS
+
+    stopped = bench_log.map_letters(
+        [
+            bench_log.LogLetter(1, 1, "t", 0.0, 0.0),
+            bench_log.LogLetter(2, 2, "é", 0.0, 0.0),
+            bench_log.LogLetter(3, 3, "e", 0.0, 0.0),
+        ],
+        LAYOUT,
+    )
+    assert [tap.aim for tap in stopped] == ["t"]
+
+
+def test_parse_time_accepts_iso_and_epoch_milliseconds():
+    assert bench_log.parse_time("1700000000123") == 1_700_000_000_123
+    assert bench_log.parse_time("2026-12-16T00:00:00+00:00") == 1_797_379_200_000
+    assert bench_log.parse_time("2026-12-16T00:00:00Z") == 1_797_379_200_000
+    with pytest.raises(Exception):
+        bench_log.parse_time("not a time")
+
+
+def test_missing_model_is_an_error_and_empty_log_writes_no_examples(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "teh", "the", "", ["teh", "the"], 1),
+            (2_000, "en-US", "", "past", "the ", ["past"], 0),
+        ],
+        letters=word_letters(500, "teh"),
+    )
+    with pytest.raises(FileNotFoundError):
+        bench_log.run_bench(path, tmp_path / "missing.gguf")
+    empty = make_log(
+        tmp_path / "empty.db",
+        commits=[],
+        letters=[],
+    )
+    # A dummy model file is enough when there are no cases to score.
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    examples = tmp_path / "examples.jsonl"
+    result = bench_log.run_bench(empty, model, examples_path=examples)
+    assert result.searches == 0
+    assert examples.read_text(encoding="utf-8") == ""
+    assert "no searches" in bench_log.format_report(result)
+
+
+def test_heliboard_space_uses_autocorrection_typed_word_and_counts_strip_picks(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Space alone commits the typed word, not offered[1] ("stores").
+            (1_000, "en-US", "store", "store", "", ["store", "stores", "stored"], -1),
+            # The autocorrection logged just after the commit is what space commits.
+            (2_000, "en-US", "teh", "the", "", ["teh", "wrong"], -1),
+            # Picked from the strip with no autocorrection: space would not give it.
+            (3_000, "en-US", "wrold", "world", "", ["wrold", "world"], 1),
+        ],
+        letters=[
+            *word_letters(500, "store"),
+            *word_letters(1_500, "teh"),
+            *word_letters(2_500, "wrold"),
+        ],
+        autocorrections=[(2_050, "teh", "the")],
+    )
+    data = bench_log.load_log(path)
+    assert len(data.autocorrections) == 1
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert skipped.uncommitted_letter_rows == 0
+    by_typed = {case.commit.typed_text: case for case in cases}
+    assert by_typed["store"].heliboard_space == "store"
+    assert not by_typed["store"].picked_from_strip
+    assert by_typed["teh"].heliboard_space == "the"
+    assert not by_typed["teh"].picked_from_strip
+    assert by_typed["wrold"].heliboard_space is None
+    assert by_typed["wrold"].picked_from_strip
+
+    tally = bench_log.Tally()
+    guesses = {"store": ["store"], "the": ["the"], "world": ["world"]}
+    for case in cases:
+        tally.add(case, guesses[case.right])
+    assert tally.total.words == 3
+    assert tally.total.heliboard_words == 3
+    assert tally.total.heliboard_right == 2
+    assert tally.total.picked_from_strip == 1
+    report = bench_log.format_report(
+        bench_log.BenchResult(
+            tally=tally,
+            skipped=skipped,
+            heliboard_before=None,
+            elapsed_seconds=0.0,
+            searches=3,
+        )
+    )
+    assert "HeliBoard's space right" in report
+    assert "Words picked from the strip: 1 of 3" in report
+    assert "offered[1]" not in report
+
+
+def test_taps_match_the_typed_word_and_drop_uncommitted_rows(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "store", "store", "", ["store"], -1),
+            (2_000, "en-US", "store", "store", "", ["store"], -1),
+            (3_000, "en-US", "", "world", "", ["world"], -1),
+            (4_000, "en-US", "store", "store", "", ["store"], -1),
+        ],
+        letters=[
+            # Abandoned search-box run "abc" followed by "store".
+            *word_letters(500, "abcstore"),
+            # Typed "stp", backspaced it and typed "store".
+            *word_letters(1_500, "stpstore"),
+            # Letters deleted before a next-word pick with an empty typed word.
+            *word_letters(2_500, "xyz"),
+            # Backspacing with an overlapping prefix leaves taps that don't match.
+            *word_letters(3_500, "stpore"),
+            (5_000, "q", 0.0, 0.0),
+            (5_100, "w", 0.0, 0.0),
+            (5_200, "e", 0.0, 0.0),
+        ],
+    )
+    data = bench_log.load_log(path)
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert [case.commit.typed_text for case in cases] == ["store", "store"]
+    assert [
+        "".join(str(tap.aim) for tap in case.taps) for case in cases
+    ] == ["store", "store"]
+    assert skipped.english_no_taps == 1
+    assert skipped.taps_mismatch == 1
+    assert skipped.non_english_commits == 0
+    # 3 extra rows in abcstore + 3 in stpstore + 3 xyz + 6 stpore + 3 trailing.
+    assert skipped.uncommitted_letter_rows == 18
+
+
+def test_typed_tap_letters_stops_at_first_non_letter():
+    assert bench_log.typed_tap_letters("store") == "store"
+    assert bench_log.typed_tap_letters("don't") == "don"
+    assert bench_log.typed_tap_letters("well-known") == "well"
+    assert bench_log.typed_tap_letters("") == ""
+
+
+def test_model_words_follow_phone_casing_dedup_and_typed_word(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "teh", "the", "a ", ["teh", "the"], 1),
+            (2_000, "en-US", "hello", "world", "b ", ["hello", "world"], 1),
+            (3_000, "en-US", "store", "store", "c ", ["store"], -1),
+            (4_000, "en-US", "Store", "Store", "d ", ["Store"], -1),
+        ],
+        letters=[
+            *word_letters(500, "teh"),
+            *word_letters(1_500, "hello"),
+            *word_letters(2_500, "store"),
+            *word_letters(3_500, "Store"),
+        ],
+    )
+    raw_by_context = {
+        "a ": ["The", "the", "teh"],
+        "b ": ["Hello", "hello", "world"],
+        "c ": ["Store", "shop"],
+        "d ": ["Shop", "store"],
+    }
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_by_context[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    examples = tmp_path / "examples.jsonl"
+    result = bench_log.run_bench(path, model, examples_path=examples)
+    entries = {
+        entry["typed"]: entry
+        for entry in (
+            json.loads(line)
+            for line in examples.read_text(encoding="utf-8").splitlines()
+        )
+    }
+    expected = {
+        "teh": ["the"],
+        "hello": ["hello", "world"],
+        "store": ["store", "shop"],
+        "Store": ["Shop"],
+    }
+    for typed, top in expected.items():
+        assert entries[typed]["model_top3"] == top
+        assert len({word.lower() for word in top}) == len(top)
+    assert entries["teh"]["model_top1_right"] is True
+    assert entries["hello"]["model_top3_right"] is True
+    assert entries["store"]["model_top1_right"] is True
+    assert entries["Store"]["model_top1_right"] is False
+    report = bench_log.format_report(result)
+    assert "known-word dictionary filter is not applied" in report
+    assert "20 characters of context" in report
+    assert "Backspaced-and-retyped words are skipped" in report
+
+
+def test_bad_log_cell_does_not_appear_in_stdout_or_stderr(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[(1_000, "en-US", "safe", "safe", "", ["safe"], -1)],
+        letters=[],
+    )
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE commits SET typed_text = CAST(? AS TEXT), "
+            "context_before = CAST(? AS TEXT) WHERE id = 1",
+            (b"secret_\xed\xa0\x80typed", b"secret_\xf0\x28\x8c\x28context"),
+        )
+        db.commit()
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "keyboard_model.bench_log",
+            str(path),
+            "--model",
+            str(model),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "secret_" not in result.stdout
+    assert "secret_" not in result.stderr
+    data = bench_log.load_log(path)
+    assert "\ufffd" in data.commits[0].typed_text
+
+
+def test_bad_log_row_error_names_only_table_id_and_column(tmp_path):
+    offered_path = make_log(
+        tmp_path / "offered.db",
+        commits=[(1_000, "en-US", "teh", "the", "", ["teh", "the"], 1)],
+        letters=[],
+    )
+    with sqlite3.connect(offered_path) as db:
+        db.execute(
+            "UPDATE commits SET offered = CAST(? AS TEXT) WHERE id = 1",
+            (b"not json secret_offered",),
+        )
+        db.commit()
+    with pytest.raises(ValueError) as caught:
+        bench_log.load_log(offered_path)
+    message = str(caught.value)
+    assert "commits" in message
+    assert "1" in message
+    assert "offered" in message
+    assert "secret_offered" not in message
+
+    number_path = make_log(
+        tmp_path / "number.db",
+        commits=[(1_000, "en-US", "teh", "the", "", ["teh", "the"], 1)],
+        letters=[],
+    )
+    with sqlite3.connect(number_path) as db:
+        db.execute(
+            "UPDATE commits SET used_index = CAST(? AS TEXT) WHERE id = 1",
+            (b"secret_index",),
+        )
+        db.commit()
+    with pytest.raises(ValueError) as caught:
+        bench_log.load_log(number_path)
+    message = str(caught.value)
+    assert "commits" in message
+    assert "1" in message
+    assert "used_index" in message
+    assert "secret_index" not in message
