@@ -331,8 +331,12 @@ def test_bench_log_scores_a_synthetic_log_through_the_q6_k_gguf(
     ) == 0
     out = capsys.readouterr().out
     assert "English commits with taps: 2 (typed word already right: 1, typed word differs: 1)" in out
-    assert "Skipped: 1 English commits with no taps, 1 trailing letter rows with no commit, 0 non-English commits" in out
-    assert "HeliBoard offered[1] counted on 1 of 2 words" in out
+    assert (
+        "Skipped: 1 English commits with no taps, 0 commits where taps don't "
+        "match the typed word, 1 uncommitted letter rows, 0 non-English commits"
+        in out
+    )
+    assert "HeliBoard's space counted on 1 of 2 words" in out
     assert "model counted on all 2" in out
     assert "Model search:" in out
     # The default output says only totals, never a word or context from the log.
@@ -342,9 +346,12 @@ def test_bench_log_scores_a_synthetic_log_through_the_q6_k_gguf(
     assert len(entries) == 2
     assert entries[0]["typed"] == "teh"
     assert entries[0]["right"] == "teh"
-    assert entries[0]["heliboard_offered_1"] == "the"
+    assert entries[0]["heliboard_space"] == "the"
+    assert entries[0]["heliboard_picked_from_strip"] is False
     assert entries[1]["typed"] == "helo"
     assert entries[1]["right"] == "hello"
+    assert entries[1]["heliboard_space"] is None
+    assert entries[1]["heliboard_picked_from_strip"] is True
     for entry in entries:
         top = entry["model_top3"]
         assert len(top) <= 3

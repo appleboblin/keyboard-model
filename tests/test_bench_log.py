@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -137,7 +139,8 @@ def test_skip_rules_ignore_search_boxes_no_tap_commits_and_other_languages(tmp_p
     assert [case.commit.typed_text for case in cases] == ["hellp", "wrold"]
     assert skipped.non_english_commits == 1
     assert skipped.english_no_taps == 1
-    assert skipped.trailing_letter_rows == 3
+    assert skipped.taps_mismatch == 0
+    assert skipped.uncommitted_letter_rows == 3
     assert len(cases[0].taps) == 5
     assert cases[1].taps  # letters at 500.. were consumed by the first commit
 
@@ -185,11 +188,11 @@ def test_undo_makes_the_restored_word_right(tmp_path):
     assert right_group.model_top3 == 1
     assert differs.words == 2
     assert differs.heliboard_words == 2
-    assert differs.heliboard_right == 1
+    assert differs.heliboard_right == 2
     assert differs.model_top1 == 1
     assert differs.model_top3 == 2
-    assert tally.total.fixes == 1  # commit 3: offered "helo" was wrong
-    assert tally.total.breaks == 1  # commit 2: offered "the" was right
+    assert tally.total.fixes == 0  # commit 3 autocorrected hello was right
+    assert tally.total.breaks == 1  # commit 2: space would commit "the"
 
 
 def test_date_split_counts_heliboard_only_before_cutoff_and_model_everywhere(tmp_path):
@@ -254,6 +257,9 @@ def test_date_split_counts_heliboard_only_before_cutoff_and_model_everywhere(tmp
         )
     )
     assert "typed word already right: 1" in report
+    assert "HeliBoard's space right" in report
+    assert "HeliBoard's space counted on 2 of 4 words" in report
+    assert "Words picked from the strip: 1 of 2" in report
     assert "model counted on all 4" in report
     assert "1/2 (50.0%)" in report
     assert "2/4 (50.0%)" in report
@@ -351,3 +357,240 @@ def test_missing_model_is_an_error_and_empty_log_writes_no_examples(tmp_path):
     assert result.searches == 0
     assert examples.read_text(encoding="utf-8") == ""
     assert "no searches" in bench_log.format_report(result)
+
+
+def test_heliboard_space_uses_autocorrection_typed_word_and_counts_strip_picks(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Space alone commits the typed word, not offered[1] ("stores").
+            (1_000, "en-US", "store", "store", "", ["store", "stores", "stored"], -1),
+            # The autocorrection logged just after the commit is what space commits.
+            (2_000, "en-US", "teh", "the", "", ["teh", "wrong"], -1),
+            # Picked from the strip with no autocorrection: space would not give it.
+            (3_000, "en-US", "wrold", "world", "", ["wrold", "world"], 1),
+        ],
+        letters=[
+            *word_letters(500, "store"),
+            *word_letters(1_500, "teh"),
+            *word_letters(2_500, "wrold"),
+        ],
+        autocorrections=[(2_050, "teh", "the")],
+    )
+    data = bench_log.load_log(path)
+    assert len(data.autocorrections) == 1
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert skipped.uncommitted_letter_rows == 0
+    by_typed = {case.commit.typed_text: case for case in cases}
+    assert by_typed["store"].heliboard_space == "store"
+    assert not by_typed["store"].picked_from_strip
+    assert by_typed["teh"].heliboard_space == "the"
+    assert not by_typed["teh"].picked_from_strip
+    assert by_typed["wrold"].heliboard_space is None
+    assert by_typed["wrold"].picked_from_strip
+
+    tally = bench_log.Tally()
+    guesses = {"store": ["store"], "the": ["the"], "world": ["world"]}
+    for case in cases:
+        tally.add(case, guesses[case.right])
+    assert tally.total.words == 3
+    assert tally.total.heliboard_words == 3
+    assert tally.total.heliboard_right == 2
+    assert tally.total.picked_from_strip == 1
+    report = bench_log.format_report(
+        bench_log.BenchResult(
+            tally=tally,
+            skipped=skipped,
+            heliboard_before=None,
+            elapsed_seconds=0.0,
+            searches=3,
+        )
+    )
+    assert "HeliBoard's space right" in report
+    assert "Words picked from the strip: 1 of 3" in report
+    assert "offered[1]" not in report
+
+
+def test_taps_match_the_typed_word_and_drop_uncommitted_rows(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "store", "store", "", ["store"], -1),
+            (2_000, "en-US", "store", "store", "", ["store"], -1),
+            (3_000, "en-US", "", "world", "", ["world"], -1),
+            (4_000, "en-US", "store", "store", "", ["store"], -1),
+        ],
+        letters=[
+            # Abandoned search-box run "abc" followed by "store".
+            *word_letters(500, "abcstore"),
+            # Typed "stp", backspaced it and typed "store".
+            *word_letters(1_500, "stpstore"),
+            # Letters deleted before a next-word pick with an empty typed word.
+            *word_letters(2_500, "xyz"),
+            # Backspacing with an overlapping prefix leaves taps that don't match.
+            *word_letters(3_500, "stpore"),
+            (5_000, "q", 0.0, 0.0),
+            (5_100, "w", 0.0, 0.0),
+            (5_200, "e", 0.0, 0.0),
+        ],
+    )
+    data = bench_log.load_log(path)
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert [case.commit.typed_text for case in cases] == ["store", "store"]
+    assert [
+        "".join(str(tap.aim) for tap in case.taps) for case in cases
+    ] == ["store", "store"]
+    assert skipped.english_no_taps == 1
+    assert skipped.taps_mismatch == 1
+    assert skipped.non_english_commits == 0
+    # 3 extra rows in abcstore + 3 in stpstore + 3 xyz + 6 stpore + 3 trailing.
+    assert skipped.uncommitted_letter_rows == 18
+
+
+def test_typed_tap_letters_stops_at_first_non_letter():
+    assert bench_log.typed_tap_letters("store") == "store"
+    assert bench_log.typed_tap_letters("don't") == "don"
+    assert bench_log.typed_tap_letters("well-known") == "well"
+    assert bench_log.typed_tap_letters("") == ""
+
+
+def test_model_words_follow_phone_casing_dedup_and_typed_word(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "teh", "the", "a ", ["teh", "the"], 1),
+            (2_000, "en-US", "hello", "world", "b ", ["hello", "world"], 1),
+            (3_000, "en-US", "store", "store", "c ", ["store"], -1),
+            (4_000, "en-US", "Store", "Store", "d ", ["Store"], -1),
+        ],
+        letters=[
+            *word_letters(500, "teh"),
+            *word_letters(1_500, "hello"),
+            *word_letters(2_500, "store"),
+            *word_letters(3_500, "Store"),
+        ],
+    )
+    raw_by_context = {
+        "a ": ["The", "the", "teh"],
+        "b ": ["Hello", "hello", "world"],
+        "c ": ["Store", "shop"],
+        "d ": ["Shop", "store"],
+    }
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_by_context[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    examples = tmp_path / "examples.jsonl"
+    result = bench_log.run_bench(path, model, examples_path=examples)
+    entries = {
+        entry["typed"]: entry
+        for entry in (
+            json.loads(line)
+            for line in examples.read_text(encoding="utf-8").splitlines()
+        )
+    }
+    expected = {
+        "teh": ["the"],
+        "hello": ["hello", "world"],
+        "store": ["store", "shop"],
+        "Store": ["Shop"],
+    }
+    for typed, top in expected.items():
+        assert entries[typed]["model_top3"] == top
+        assert len({word.lower() for word in top}) == len(top)
+    assert entries["teh"]["model_top1_right"] is True
+    assert entries["hello"]["model_top3_right"] is True
+    assert entries["store"]["model_top1_right"] is True
+    assert entries["Store"]["model_top1_right"] is False
+    report = bench_log.format_report(result)
+    assert "known-word dictionary filter is not applied" in report
+    assert "20 characters of context" in report
+    assert "Backspaced-and-retyped words are skipped" in report
+
+
+def test_bad_log_cell_does_not_appear_in_stdout_or_stderr(tmp_path):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[(1_000, "en-US", "safe", "safe", "", ["safe"], -1)],
+        letters=[],
+    )
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE commits SET typed_text = CAST(? AS TEXT), "
+            "context_before = CAST(? AS TEXT) WHERE id = 1",
+            (b"secret_\xed\xa0\x80typed", b"secret_\xf0\x28\x8c\x28context"),
+        )
+        db.commit()
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "keyboard_model.bench_log",
+            str(path),
+            "--model",
+            str(model),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "secret_" not in result.stdout
+    assert "secret_" not in result.stderr
+    data = bench_log.load_log(path)
+    assert "\ufffd" in data.commits[0].typed_text
+
+
+def test_bad_log_row_error_names_only_table_id_and_column(tmp_path):
+    offered_path = make_log(
+        tmp_path / "offered.db",
+        commits=[(1_000, "en-US", "teh", "the", "", ["teh", "the"], 1)],
+        letters=[],
+    )
+    with sqlite3.connect(offered_path) as db:
+        db.execute(
+            "UPDATE commits SET offered = CAST(? AS TEXT) WHERE id = 1",
+            (b"not json secret_offered",),
+        )
+        db.commit()
+    with pytest.raises(ValueError) as caught:
+        bench_log.load_log(offered_path)
+    message = str(caught.value)
+    assert "commits" in message
+    assert "1" in message
+    assert "offered" in message
+    assert "secret_offered" not in message
+
+    number_path = make_log(
+        tmp_path / "number.db",
+        commits=[(1_000, "en-US", "teh", "the", "", ["teh", "the"], 1)],
+        letters=[],
+    )
+    with sqlite3.connect(number_path) as db:
+        db.execute(
+            "UPDATE commits SET used_index = CAST(? AS TEXT) WHERE id = 1",
+            (b"secret_index",),
+        )
+        db.commit()
+    with pytest.raises(ValueError) as caught:
+        bench_log.load_log(number_path)
+    message = str(caught.value)
+    assert "commits" in message
+    assert "1" in message
+    assert "used_index" in message
+    assert "secret_index" not in message

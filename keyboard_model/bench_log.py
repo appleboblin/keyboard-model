@@ -3,8 +3,8 @@
 The input is the SQLite database exported by HeliBoard's opt-in typing log.
 The log interface lives in `helium314.keyboard.latin.typinglog` (`TypingLog.kt`
 and `SqliteTypingLog.kt`); its commits, letters, autocorrections and undos are
-linked only by time.  A commit's taps are the letter rows since the previous
-commit, and a commit's right word is its committed word unless an undo
+linked only by time.  A commit's taps are the last letter rows before it that
+spell its typed word, and its right word is its committed word unless an undo
 restored the word that was typed.
 
 This script reads the log only and prints counts and percentages.  Nothing
@@ -15,7 +15,7 @@ belong in ~/keyboard-model-private/.
         --model runs/full-6h/gguf/model-q6_k.gguf \\
         --heliboard-before 2026-12-16
 
-HeliBoard's offered[1] counts only use commits before `--heliboard-before`
+HeliBoard's space counts only use commits before `--heliboard-before`
 (an ISO 8601 date/time, or epoch milliseconds), because builds from
 2026-12-16 put model words in the strip too.  The model is scored on every
 record, through the GGUF's own vocabulary and `llama_backend`; its prompt uses
@@ -23,6 +23,10 @@ the logged 20 characters of context and the taps mapped onto
 `configs/layouts/qwerty.toml`, the same way the app's EnglishTapMapper and
 QwertyTapBlend do.  Word matches ignore case, as in evaluate.py and because
 taps carry none.
+
+HeliBoard's space is what pressing space alone would commit: the autocorrection
+logged just after the commit, or the typed word when it was committed as typed.
+A word picked from the suggestion strip is counted as a HeliBoard miss.
 """
 
 from __future__ import annotations
@@ -94,17 +98,27 @@ class LogUndo:
 
 
 @dataclass(frozen=True)
+class LogAutocorrect:
+    id: int
+    time_ms: int
+    typed_text: str
+    corrected_text: str
+
+
+@dataclass(frozen=True)
 class LogData:
     commits: tuple[LogCommit, ...]
     letters: tuple[LogLetter, ...]
     undos: tuple[LogUndo, ...]
+    autocorrections: tuple[LogAutocorrect, ...]
 
 
 @dataclass(frozen=True)
 class SkipCounts:
     non_english_commits: int = 0
     english_no_taps: int = 0
-    trailing_letter_rows: int = 0
+    taps_mismatch: int = 0
+    uncommitted_letter_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -114,7 +128,8 @@ class Case:
     commit: LogCommit
     right: str
     taps: tuple[Tap, ...]
-    offered_second: str | None
+    heliboard_space: str | None
+    picked_from_strip: bool
 
 
 def is_english(language: str) -> bool:
@@ -122,68 +137,141 @@ def is_english(language: str) -> bool:
     return language.lower().replace("_", "-").split("-")[0] == "en"
 
 
+def _text(value: Any) -> str:
+    """Decode log text without ever failing on a bad byte."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _row_id(value: Any, table: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{table} column id: expected an integer") from None
+
+
+def _int_field(value: Any, table: str, row_id: int, column: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{table} id {row_id} column {column}: expected an integer"
+        ) from None
+
+
+def _float_field(value: Any, table: str, row_id: int, column: str) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"{table} id {row_id} column {column}: expected a number"
+        ) from None
+
+
 def load_log(path: str | Path) -> LogData:
-    """Read the exported SQLite typing log without modifying the file."""
+    """Read the exported SQLite typing log without modifying the file.
+
+    Text is read as bytes and decoded with replacement, so invalid UTF-8 never
+    ends up in sqlite's exception message.  Row errors name only the table, id
+    and column, never the cell's value.
+    """
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"no typing log database at {path}")
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
+        connection.text_factory = bytes
         commits = []
         for row in connection.execute(
             "SELECT id, time_ms, language, typed_text, committed_text, "
             "context_before, offered, used_index FROM commits "
             "ORDER BY time_ms, id"
         ):
-            commit_id, time_ms, language, typed, committed, context, raw, used = row
+            commit_id = _row_id(row[0], "commits")
+            raw_offered = _text(row[6])
             try:
-                offered = json.loads(raw)
-            except (TypeError, ValueError) as error:
-                raise ValueError(f"commit {commit_id} has unreadable offered JSON") from error
+                offered = json.loads(raw_offered)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"commits id {commit_id} column offered: not valid JSON"
+                ) from None
             if not isinstance(offered, list) or not all(
                 isinstance(word, str) for word in offered
             ):
-                raise ValueError(f"commit {commit_id} offered is not a list of words")
+                raise ValueError(
+                    f"commits id {commit_id} column offered: expected a list of strings"
+                )
             commits.append(
                 LogCommit(
-                    id=int(commit_id),
-                    time_ms=int(time_ms),
-                    language=str(language),
-                    typed_text=str(typed),
-                    committed_text=str(committed),
-                    context_before=str(context),
+                    id=commit_id,
+                    time_ms=_int_field(row[1], "commits", commit_id, "time_ms"),
+                    language=_text(row[2]),
+                    typed_text=_text(row[3]),
+                    committed_text=_text(row[4]),
+                    context_before=_text(row[5]),
                     offered=tuple(offered),
-                    used_index=int(used),
+                    used_index=_int_field(row[7], "commits", commit_id, "used_index"),
                 )
             )
-        letters = tuple(
-            LogLetter(
-                id=int(row[0]),
-                time_ms=int(row[1]),
-                letter=str(row[2]),
-                x_offset=float(row[3]),
-                y_offset=float(row[4]),
+        letters = []
+        for row in connection.execute(
+            "SELECT id, time_ms, letter, x_offset, y_offset FROM letters "
+            "ORDER BY time_ms, id"
+        ):
+            letter_id = _row_id(row[0], "letters")
+            letters.append(
+                LogLetter(
+                    id=letter_id,
+                    time_ms=_int_field(row[1], "letters", letter_id, "time_ms"),
+                    letter=_text(row[2]),
+                    x_offset=_float_field(row[3], "letters", letter_id, "x_offset"),
+                    y_offset=_float_field(row[4], "letters", letter_id, "y_offset"),
+                )
             )
-            for row in connection.execute(
-                "SELECT id, time_ms, letter, x_offset, y_offset FROM letters "
+        undos = []
+        for row in connection.execute(
+            "SELECT id, time_ms, corrected_text, restored_text FROM undos "
+            "ORDER BY time_ms, id"
+        ):
+            undo_id = _row_id(row[0], "undos")
+            undos.append(
+                LogUndo(
+                    id=undo_id,
+                    time_ms=_int_field(row[1], "undos", undo_id, "time_ms"),
+                    corrected_text=_text(row[2]),
+                    restored_text=_text(row[3]),
+                )
+            )
+        try:
+            autocorrection_rows = connection.execute(
+                "SELECT id, time_ms, typed_text, corrected_text FROM autocorrections "
                 "ORDER BY time_ms, id"
             )
-        )
-        undos = tuple(
-            LogUndo(
-                id=int(row[0]),
-                time_ms=int(row[1]),
-                corrected_text=str(row[2]),
-                restored_text=str(row[3]),
-            )
-            for row in connection.execute(
-                "SELECT id, time_ms, corrected_text, restored_text FROM undos "
-                "ORDER BY time_ms, id"
-            )
-        )
+            autocorrections = []
+            for row in autocorrection_rows:
+                autocorrect_id = _row_id(row[0], "autocorrections")
+                autocorrections.append(
+                    LogAutocorrect(
+                        id=autocorrect_id,
+                        time_ms=_int_field(
+                            row[1], "autocorrections", autocorrect_id, "time_ms"
+                        ),
+                        typed_text=_text(row[2]),
+                        corrected_text=_text(row[3]),
+                    )
+                )
+        except sqlite3.OperationalError as error:
+            if "no such table: autocorrections" not in str(error):
+                raise
+            autocorrections = []
     finally:
         connection.close()
-    return LogData(tuple(commits), letters, undos)
+    return LogData(
+        tuple(commits), tuple(letters), tuple(undos), tuple(autocorrections)
+    )
 
 
 def assign_letters(
@@ -191,8 +279,9 @@ def assign_letters(
 ) -> tuple[dict[int, tuple[LogLetter, ...]], int]:
     """Give each commit the letter rows since the previous commit.
 
-    A trailing run of letters with no commit (e.g. a search box left without a
-    commit) is returned as its row count and never becomes a commit's taps.
+    Rows after the last commit are returned as their count.  Commits of every
+    language consume the rows before them; matching rows to a commit's typed
+    word happens later.
     """
     ordered_commits = sorted(commits, key=lambda item: (item.time_ms, item.id))
     ordered_letters = sorted(letters, key=lambda item: (item.time_ms, item.id))
@@ -227,6 +316,37 @@ def right_words(
     return right
 
 
+def commit_autocorrections(
+    commits: Sequence[LogCommit], autocorrections: Sequence[LogAutocorrect]
+) -> dict[int, LogAutocorrect]:
+    """Match each commit to the autocorrection logged just after it."""
+    ordered_commits = sorted(commits, key=lambda item: (item.time_ms, item.id))
+    ordered_autocorrections = sorted(
+        autocorrections, key=lambda item: (item.time_ms, item.id)
+    )
+    matched: dict[int, LogAutocorrect] = {}
+    used: set[int] = set()
+    for index, commit in enumerate(ordered_commits):
+        next_time = (
+            ordered_commits[index + 1].time_ms
+            if index + 1 < len(ordered_commits)
+            else None
+        )
+        for autocorrection in ordered_autocorrections:
+            if autocorrection.id in used:
+                continue
+            if autocorrection.time_ms < commit.time_ms:
+                continue
+            if next_time is not None and autocorrection.time_ms >= next_time:
+                continue
+            if autocorrection.typed_text != commit.typed_text:
+                continue
+            matched[commit.id] = autocorrection
+            used.add(autocorrection.id)
+            break
+    return matched
+
+
 def map_tap(
     letter: str, x_offset: float, y_offset: float, layout: Layout
 ) -> tuple[float, float]:
@@ -239,7 +359,7 @@ def map_tap(
     """
     lower = letter.lower()
     if len(lower) != 1 or lower not in layout.by_label:
-        raise ValueError(f"not a layout letter: {letter!r}")
+        raise ValueError("tap letter is not on the layout")
     key = layout.by_label[lower]
     return key.x + float(x_offset), key.y + float(y_offset)
 
@@ -260,38 +380,130 @@ def map_letters(
     return tuple(taps)
 
 
+def typed_tap_letters(typed_text: str) -> str:
+    """The typed word's letters up to the first non-letter (where tapping stops)."""
+    letters = []
+    for character in typed_text:
+        if not character.isalpha():
+            break
+        letters.append(character)
+    return "".join(letters)
+
+
+def matching_tap_rows(
+    rows: Sequence[LogLetter], typed_text: str
+) -> tuple[LogLetter, ...] | None:
+    """The last rows of the run, if they spell the typed word's letters."""
+    letters = typed_tap_letters(typed_text)
+    if not letters or len(rows) < len(letters):
+        return None
+    tail = tuple(rows[-len(letters):])
+    if "".join(row.letter.lower() for row in tail) != letters.lower():
+        return None
+    return tail
+
+
 def build_cases(
     data: LogData, layout: Layout
 ) -> tuple[list[Case], SkipCounts]:
-    """English commits with taps, with right words and mapped taps."""
+    """English commits with taps, matched to their typed words."""
     assigned, trailing = assign_letters(data.commits, data.letters)
     rights = right_words(data.commits, data.undos)
+    autocorrections = commit_autocorrections(data.commits, data.autocorrections)
     ordered = sorted(data.commits, key=lambda item: (item.time_ms, item.id))
     cases = []
     non_english = 0
     no_taps = 0
+    taps_mismatch = 0
+    uncommitted_rows = trailing
     for commit in ordered:
+        run = assigned[commit.id]
+        tail = matching_tap_rows(run, commit.typed_text)
         if not is_english(commit.language):
             non_english += 1
+            uncommitted_rows += len(run) - (len(tail) if tail is not None else 0)
             continue
-        taps = map_letters(assigned[commit.id], layout)
+        typed_letters = typed_tap_letters(commit.typed_text)
+        if not typed_letters:
+            no_taps += 1
+            uncommitted_rows += len(run)
+            continue
+        if tail is None:
+            taps_mismatch += 1
+            uncommitted_rows += len(run)
+            continue
+        uncommitted_rows += len(run) - len(tail)
+        taps = map_letters(tail, layout)
         if not taps:
             no_taps += 1
+            uncommitted_rows += len(tail)
             continue
-        offered_second = commit.offered[1] if len(commit.offered) > 1 else None
+        autocorrection = autocorrections.get(commit.id)
+        if autocorrection is not None:
+            heliboard_space = autocorrection.corrected_text
+            picked_from_strip = False
+        elif commit.committed_text == commit.typed_text:
+            heliboard_space = commit.typed_text
+            picked_from_strip = False
+        else:
+            heliboard_space = None
+            picked_from_strip = True
         cases.append(
             Case(
                 commit=commit,
                 right=rights[commit.id],
                 taps=taps,
-                offered_second=offered_second,
+                heliboard_space=heliboard_space,
+                picked_from_strip=picked_from_strip,
             )
         )
     return cases, SkipCounts(
         non_english_commits=non_english,
         english_no_taps=no_taps,
-        trailing_letter_rows=trailing,
+        taps_mismatch=taps_mismatch,
+        uncommitted_letter_rows=uncommitted_rows,
     )
+
+
+def _has_only_initial_capital(word: str) -> bool:
+    return bool(word) and word[0].isupper() and not any(
+        character.isupper() for character in word[1:]
+    )
+
+
+def normalize_model_words(words: Sequence[str], typed_text: str) -> list[str]:
+    """The model's words as ModelDictionary and Suggest would offer them.
+
+    When the typed word has no capitals, a model word with only an initial
+    capital is lowercased.  Duplicates are removed ignoring case.  Suggest
+    drops model suggestions equal to the typed word; when the first model word
+    is the typed word, it counts as what model autocorrect would commit, which
+    keeps the typed word.
+    """
+    lower_typed = not any(character.isupper() for character in typed_text)
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for original in words:
+        word = original
+        if lower_typed and _has_only_initial_capital(word):
+            word = word.lower()
+        key = word.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        normalized.append(word)
+    if not normalized:
+        return normalized
+    typed_key = typed_text.lower()
+    if normalized[0].lower() == typed_key:
+        normalized[0] = typed_text
+    else:
+        normalized = [
+            word
+            for index, word in enumerate(normalized)
+            if index == 0 or word.lower() != typed_key
+        ]
+    return normalized
 
 
 @dataclass
@@ -299,6 +511,7 @@ class GroupTally:
     words: int = 0
     heliboard_words: int = 0
     heliboard_right: int = 0
+    picked_from_strip: int = 0
     model_top1: int = 0
     model_top3: int = 0
     fixes: int = 0
@@ -315,8 +528,12 @@ class GroupTally:
         if not heliboard_scored:
             return
         self.heliboard_words += 1
-        offered = case.offered_second
-        heliboard_right = offered is not None and offered.lower() == right
+        if case.picked_from_strip:
+            self.picked_from_strip += 1
+            heliboard_right = False
+        else:
+            space = case.heliboard_space
+            heliboard_right = space is not None and space.lower() == right
         self.heliboard_right += int(heliboard_right)
         if model_top1 and not heliboard_right:
             self.fixes += 1
@@ -418,20 +635,27 @@ class BenchResult:
     searches: int
 
 
+def _heliboard_right(case: Case) -> bool:
+    if case.picked_from_strip:
+        return False
+    space = case.heliboard_space
+    return space is not None and space.lower() == case.right.lower()
+
+
 def _example_line(case: Case, guesses: Sequence[str]) -> dict[str, Any]:
     right = case.right.lower()
     top = tuple(guesses[:3])
-    offered = case.offered_second
     return {
         "time_ms": case.commit.time_ms,
         "language": case.commit.language,
         "context": case.commit.context_before,
         "typed": case.commit.typed_text,
         "right": case.right,
-        "heliboard_offered_1": offered,
+        "heliboard_space": case.heliboard_space,
+        "heliboard_picked_from_strip": case.picked_from_strip,
         "heliboard_used_index": case.commit.used_index,
         "model_top3": list(top),
-        "heliboard_right": offered is not None and offered.lower() == right,
+        "heliboard_right": _heliboard_right(case),
         "model_top1_right": bool(top) and top[0].lower() == right,
         "model_top3_right": any(word.lower() == right for word in top),
         "typed_was_right": case.commit.typed_text.lower() == right,
@@ -469,11 +693,15 @@ def run_bench(
         try:
             for case in cases:
                 started = time.perf_counter()
-                guesses = (
-                    scorer.guesses(case.commit.context_before, case.taps)
-                    if scorer is not None
-                    else []
-                )
+                if scorer is not None:
+                    raw_guesses = scorer.guesses(
+                        case.commit.context_before, case.taps
+                    )
+                    guesses = normalize_model_words(
+                        raw_guesses, case.commit.typed_text
+                    )
+                else:
+                    guesses = []
                 elapsed += time.perf_counter() - started
                 tally.add(case, guesses)
                 if examples is not None:
@@ -539,18 +767,22 @@ def format_report(result: BenchResult) -> str:
         f"{GROUP_DIFFERS}: {tally.groups[GROUP_DIFFERS].words})",
         "Skipped: "
         f"{skipped.english_no_taps} English commits with no taps, "
-        f"{skipped.trailing_letter_rows} trailing letter rows with no commit, "
+        f"{skipped.taps_mismatch} commits where taps don't match the typed word, "
+        f"{skipped.uncommitted_letter_rows} uncommitted letter rows, "
         f"{skipped.non_english_commits} non-English commits",
-        "HeliBoard offered[1] counted on "
+        "HeliBoard's space counted on "
         f"{tally.total.heliboard_words} of {total_words} words "
         f"({_cutoff_text(result.heliboard_before)}); "
         f"model counted on all {total_words}",
+        "Words picked from the strip: "
+        f"{tally.total.picked_from_strip} of {tally.total.heliboard_words} "
+        "HeliBoard-scored words (counted as HeliBoard misses)",
         "",
     ]
     headers = [
         "Group",
         "Words",
-        "HeliBoard offered[1] right",
+        "HeliBoard's space right",
         "Model top 1 right",
         "Model top 3 right",
         "Fixes",
@@ -602,7 +834,7 @@ def format_report(result: BenchResult) -> str:
         lines.append(format_row(row))
     lines.append("")
     lines.append(
-        "Fixes/Breaks compare the model's top word with HeliBoard offered[1] "
+        "Fixes/Breaks compare the model's top word with HeliBoard's space "
         "on the HeliBoard-scored words only."
     )
     if result.searches:
@@ -613,6 +845,23 @@ def format_report(result: BenchResult) -> str:
         )
     else:
         lines.append("Model search: 0.00 ms/word (no searches)")
+    lines.append(
+        "Model words apply ModelDictionary's casing rule and Suggest's "
+        "case-insensitive deduplication; HeliBoard's known-word dictionary "
+        "filter is not applied. When the first model word is the typed word "
+        "(ignoring case), it counts as keeping the typed word."
+    )
+    lines.append("Notes:")
+    lines.append(
+        "- The log keeps 20 characters of context before each word while the "
+        "phone feeds up to 32 tokens, so the model's numbers here are a little "
+        "pessimistic for that reason."
+    )
+    lines.append(
+        "- Backspaced-and-retyped words are skipped rather than reconstructed, "
+        "because the log has no delete rows. Logging backspaces in HeliBoard "
+        "would fix that later."
+    )
     return "\n".join(lines)
 
 
@@ -629,7 +878,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         metavar="TIME",
         help=(
-            "only count HeliBoard offered[1] from commits before this time "
+            "only count HeliBoard's space from commits before this time "
             "(ISO 8601 date/time, or epoch milliseconds; default: all commits)"
         ),
     )
