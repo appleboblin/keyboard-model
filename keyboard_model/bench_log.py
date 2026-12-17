@@ -32,8 +32,8 @@ column.  ``--exact-tap-bonus`` adds a search-time log-probability bonus to the
 word spelled by the taps' nearest letters; ``--tap-temperature`` overrides the
 tap blend temperature for the run.  ``--dictionary`` reads a HeliBoard main
 binary dictionary and adds a gated-model table: known typed words (in the
-dictionary, or committed earlier with used_index -1) keep the typed word, and
-unknown ones use the model's top word.
+dictionary, restored by an undo, or kept as typed in an earlier English
+commit) keep the typed word, and unknown ones use the model's top word.
 """
 
 from __future__ import annotations
@@ -465,21 +465,40 @@ def load_dictionary(path: str | Path) -> frozenset[str]:
 
 
 def known_typed_words(
-    commits: Sequence[LogCommit], dictionary_words: frozenset[str]
+    commits: Sequence[LogCommit],
+    dictionary_words: frozenset[str],
+    undos: Sequence[LogUndo] = (),
 ) -> dict[int, bool]:
     """Whether each commit's typed word was known before that commit.
 
-    A typed word is known if, ignoring case, it is in the dictionary or an
-    earlier commit in the log committed it with used_index -1 (typed and kept).
+    A typed word is known if, ignoring case, it is in the dictionary, was
+    restored by an undo at or before the commit, or was kept as typed in an
+    earlier English commit (used_index -1 with committed_text equal to
+    typed_text).
     """
     ordered = sorted(commits, key=lambda item: (item.time_ms, item.id))
-    committed_typed: set[str] = set()
+    ordered_undos = sorted(undos, key=lambda item: (item.time_ms, item.id))
+    known_words: set[str] = set()
     known: dict[int, bool] = {}
+    undo_index = 0
     for commit in ordered:
+        while (
+            undo_index < len(ordered_undos)
+            and ordered_undos[undo_index].time_ms <= commit.time_ms
+        ):
+            restored = ordered_undos[undo_index].restored_text.lower()
+            if restored:
+                known_words.add(restored)
+            undo_index += 1
         typed = commit.typed_text.lower()
-        known[commit.id] = typed in dictionary_words or typed in committed_typed
-        if commit.used_index == -1:
-            committed_typed.add(commit.committed_text.lower())
+        known[commit.id] = typed in dictionary_words or typed in known_words
+        if (
+            is_english(commit.language)
+            and commit.used_index == -1
+            and commit.committed_text.lower() == typed
+            and typed
+        ):
+            known_words.add(typed)
     return known
 
 
@@ -824,12 +843,21 @@ class GroupTally:
     ) -> None:
         """Count the gated model: a known typed word keeps the typed word."""
         right = case.right.lower()
-        top = tuple(guesses[:3])
         gated_word = (
-            case.commit.typed_text if case.known else (top[0] if top else "")
+            case.commit.typed_text if case.known else (guesses[0] if guesses else "")
         )
+        gated_top3: list[str] = []
+        seen: set[str] = set()
+        for word in (gated_word, *guesses):
+            key = word.lower()
+            if not word or key in seen:
+                continue
+            seen.add(key)
+            gated_top3.append(word)
+            if len(gated_top3) == 3:
+                break
         model_top1 = bool(gated_word) and gated_word.lower() == right
-        model_top3 = any(word.lower() == right for word in top)
+        model_top3 = any(word.lower() == right for word in gated_top3)
         self.words += 1
         self.model_top1 += int(model_top1)
         self.model_top3 += int(model_top3)
@@ -1061,7 +1089,7 @@ def run_bench(
     data = load_log(db_path)
     cases, skipped = build_cases(data, layout)
     if dictionary_words is not None:
-        known = known_typed_words(data.commits, dictionary_words)
+        known = known_typed_words(data.commits, dictionary_words, data.undos)
         cases = [
             replace(case, known=known[case.commit.id]) for case in cases
         ]
@@ -1242,7 +1270,7 @@ def format_report(result: BenchResult) -> str:
             "Words",
             "HeliBoard's space right",
             "Gated model top 1 right",
-            "Model top 3 right",
+            "Gated model top 3 right",
             "Fixes",
             "Breaks",
         ]
@@ -1297,12 +1325,14 @@ def format_report(result: BenchResult) -> str:
             lines.append(format_gated_row(row))
         lines.append("")
         lines.append(
-            "Known typed words are in the dictionary (ignoring case) or were "
-            "committed earlier in the log with used_index -1; the gated model "
-            "keeps them. Unknown typed words use the model's top word. Model top "
-            "3 right is the ungated model's top 3. Gated Fixes/Breaks compare "
-            "the gated top word with HeliBoard's space on the HeliBoard-scored "
-            "words only."
+            "Known typed words are in the dictionary (ignoring case), were "
+            "restored by an undo, or were kept as typed in an earlier English "
+            "commit (used_index -1 with committed_text equal to typed_text); the "
+            "gated model keeps them. Unknown typed words use the model's top "
+            "word. Gated model top 3 right is the gated top word followed by the "
+            "model's guesses, without duplicates, cut to 3. Gated Fixes/Breaks "
+            "compare the gated top word with HeliBoard's space on the "
+            "HeliBoard-scored words only."
         )
         lines.append("")
     lines.append(
