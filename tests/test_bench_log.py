@@ -594,3 +594,144 @@ def test_bad_log_row_error_names_only_table_id_and_column(tmp_path):
     assert "1" in message
     assert "used_index" in message
     assert "secret_index" not in message
+
+
+def _typed_case(
+    typed: str,
+    right: str,
+    *,
+    time_ms: int = 1_000,
+    heliboard_space: str | None = None,
+    picked_from_strip: bool = False,
+) -> bench_log.Case:
+    return bench_log.Case(
+        commit=bench_log.LogCommit(
+            id=time_ms,
+            time_ms=time_ms,
+            language="en-US",
+            typed_text=typed,
+            committed_text=right,
+            context_before="",
+            offered=(),
+            used_index=-1,
+        ),
+        right=right,
+        taps=(),
+        heliboard_space=right if heliboard_space is None else heliboard_space,
+        picked_from_strip=picked_from_strip,
+    )
+
+
+def test_break_reason_categories():
+    def reason(typed, right, top, can_produce=lambda word: True):
+        return bench_log.break_reason(
+            _typed_case(typed, right), top, can_produce
+        )
+
+    assert reason("store", "store", "story") == bench_log.BREAK_ONE_LETTER
+    # A transposition is one letter away too (tired -> tried).
+    assert reason("tired", "tired", "tried") == bench_log.BREAK_ONE_LETTER
+    assert reason("cat", "cat", "cut") == bench_log.BREAK_ONE_LETTER
+    assert reason("cat", "cat", "cart") == bench_log.BREAK_ONE_LETTER
+    # A longer completion is its own reason, even when it adds one letter.
+    assert reason("store", "store", "stores") == bench_log.BREAK_LONGER
+    assert reason("walk", "walk", "walking") == bench_log.BREAK_LONGER
+    assert (
+        reason("store", "store", "story", lambda word: False)
+        == bench_log.BREAK_UNPRODUCIBLE
+    )
+    assert reason("cat", "cat", "dog") == bench_log.BREAK_OTHER
+    assert reason("store", "store", "story") == bench_log.BREAK_ONE_LETTER
+
+
+def test_break_breakdown_report_counts_and_na_top3():
+    tally = bench_log.Tally(can_produce=lambda word: word != "dog")
+    cases = [
+        (bench_log.GROUP_RIGHT, _typed_case("store", "store"), ["story"]),
+        (bench_log.GROUP_RIGHT, _typed_case("cat", "cat"), ["cats"]),
+        (bench_log.GROUP_RIGHT, _typed_case("dog", "dog"), ["zebra"]),
+        (bench_log.GROUP_RIGHT, _typed_case("sun", "sun"), ["apple"]),
+        (
+            bench_log.GROUP_DIFFERS,
+            _typed_case(
+                "teh",
+                "the",
+                heliboard_space="teh",
+                picked_from_strip=True,
+            ),
+            ["the"],
+        ),
+    ]
+    for group, case, guesses in cases:
+        tally.add(case, guesses)
+        assert (
+            case.commit.typed_text.lower() == case.right.lower()
+        ) == (group == bench_log.GROUP_RIGHT)
+
+    right = tally.groups[bench_log.GROUP_RIGHT]
+    assert right.breaks == 4
+    assert right.break_reasons == {
+        bench_log.BREAK_UNPRODUCIBLE: 1,
+        bench_log.BREAK_ONE_LETTER: 1,
+        bench_log.BREAK_LONGER: 1,
+        bench_log.BREAK_OTHER: 1,
+    }
+    assert tally.total.break_reasons == right.break_reasons
+    assert tally.total.fixes == 1
+
+    report = bench_log.format_report(
+        bench_log.BenchResult(
+            tally=tally,
+            skipped=bench_log.SkipCounts(),
+            heliboard_before=None,
+            elapsed_seconds=0.0,
+            searches=5,
+            exact_tap_bonus=2.0,
+        )
+    )
+    assert "Search options: exact-tap bonus 2" in report
+    assert "Breaks by reason:" in report
+    for reason, expected in (
+        (bench_log.BREAK_UNPRODUCIBLE, ["1", "0", "1"]),
+        (bench_log.BREAK_ONE_LETTER, ["1", "0", "1"]),
+        (bench_log.BREAK_LONGER, ["1", "0", "1"]),
+        (bench_log.BREAK_OTHER, ["1", "0", "1"]),
+    ):
+        line = next(
+            line for line in report.splitlines() if line.startswith(reason)
+        )
+        assert line.split()[-3:] == expected
+    right_line = next(
+        line
+        for line in report.splitlines()
+        if line.startswith(bench_log.GROUP_RIGHT)
+    )
+    assert "n/a" in right_line
+    differs_line = next(
+        line
+        for line in report.splitlines()
+        if line.startswith(bench_log.GROUP_DIFFERS)
+    )
+    assert "n/a" not in differs_line
+
+
+def test_bench_log_option_validation(tmp_path):
+    with pytest.raises(ValueError, match="nonnegative"):
+        bench_log.run_bench("x.db", "m.gguf", exact_tap_bonus=-1.0)
+    with pytest.raises(ValueError, match="finite"):
+        bench_log.run_bench("x.db", "m.gguf", exact_tap_bonus=float("nan"))
+    with pytest.raises(ValueError, match="positive"):
+        bench_log.run_bench("x.db", "m.gguf", tap_temperature=0.0)
+    args = bench_log.parse_args(
+        [
+            "log.db",
+            "--model",
+            "m.gguf",
+            "--exact-tap-bonus",
+            "2.5",
+            "--tap-temperature",
+            "0.5",
+        ]
+    )
+    assert args.exact_tap_bonus == 2.5
+    assert args.tap_temperature == 0.5

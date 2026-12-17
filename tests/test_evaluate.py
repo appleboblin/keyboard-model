@@ -611,3 +611,105 @@ def test_hash_building_clears_dead_writers_and_checks_free_space(repeated, tmp_p
     with pytest.raises(OSError, match="GB free"):
         training_hashes(repeated, tmp_path)
     assert not list(tmp_path.glob(f"{name}*"))
+
+
+def _tap_prompt(tokenizer, word, context=()):
+    letters = tokenizer.letter_ids()
+    tap_ids = [[letters[character]] for character in word]
+    tap_weights = [[1.0] for _ in word]
+    return make_prompt(tokenizer, context, tap_ids, tap_weights)
+
+
+def test_exact_tap_word_uses_each_taps_nearest_letter(loaded):
+    tokenizer = loaded.tokenizer
+    search = WordSearch(
+        loaded.model, tokenizer, torch.device("cpu"), exact_tap_bonus=1.0
+    )
+    assert search._exact_tap_word(make_prompt(tokenizer, [])) is None
+    # The highest-weight letter of each blended tap is its nearest key.
+    prompt = make_prompt(
+        tokenizer,
+        [],
+        [
+            [tokenizer.letter_ids()["t"], tokenizer.letter_ids()["r"]],
+            [tokenizer.letter_ids()["h"]],
+            [tokenizer.letter_ids()["e"], tokenizer.letter_ids()["a"]],
+        ],
+        [[0.9, 0.1], [1.0], [0.6, 0.4]],
+    )
+    assert search._exact_tap_word(prompt) == "the"
+
+
+def test_exact_tap_bonus_reranks_a_finished_tapped_word(loaded):
+    tokenizer = loaded.tokenizer
+    piece = tokenizer.processor.piece_to_id
+    ids = {
+        name: piece(name)
+        for name in ["▁the", "▁c", "▁d", "h", "e", "a", "t", "o", "g"]
+    }
+    end = tokenizer.eos_id
+    search = WordSearch(
+        loaded.model, tokenizer, torch.device("cpu"), exact_tap_bonus=0.0
+    )
+    _scripted(
+        search,
+        [
+            (0.40, [ids["▁the"], end]),
+            (0.30, [ids["▁c"], ids["a"], ids["t"], end]),
+            (0.25, [ids["▁d"], ids["o"], ids["g"], end]),
+        ],
+        loaded.model.config.vocab_size,
+    )
+    prompt = _tap_prompt(tokenizer, "cat")
+    base = search.words_with_scores([prompt], top=3)[0]
+    assert base[0][0] == "the"
+    base_cat = dict(base)["cat"]
+
+    search.exact_tap_bonus = 1.5
+    boosted = search.words_with_scores([prompt], top=3)[0]
+    assert boosted[0][0] == "cat"
+    assert boosted[0][1] == pytest.approx(base_cat + 1.5, abs=1e-6)
+
+
+def test_exact_tap_bonus_scores_a_tapped_word_outside_the_beam(loaded):
+    tokenizer = loaded.tokenizer
+    piece = tokenizer.processor.piece_to_id
+    ids = {
+        name: piece(name)
+        for name in ["▁the", "▁c", "▁d", "h", "e", "a", "t", "o", "g"]
+    }
+    end = tokenizer.eos_id
+    search = WordSearch(
+        loaded.model, tokenizer, torch.device("cpu"), exact_tap_bonus=5.0
+    )
+    _scripted(
+        search,
+        [
+            (0.55, [ids["▁c"], ids["a"], ids["t"], end]),
+            (0.40, [ids["▁d"], ids["o"], ids["g"], end]),
+        ],
+        loaded.model.config.vocab_size,
+    )
+    search._word_logprob = lambda prompt, word: -2.0
+    prompt = _tap_prompt(tokenizer, "the")
+
+    boosted = search.words_with_scores([prompt], top=3)[0]
+    assert boosted[0][0].lower() == "the"
+    assert boosted[0][1] == pytest.approx(3.0)
+
+    search.exact_tap_bonus = 0.0
+    base = search.words_with_scores([prompt], top=3)[0]
+    words = [word for word, _ in base]
+    assert words[:2] == ["cat", "dog"]
+    assert "the" not in words
+
+
+def test_exact_tap_bonus_must_be_nonnegative_and_finite(loaded):
+    for value in (-0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="exact_tap_bonus"):
+            WordSearch(
+                loaded.model,
+                loaded.tokenizer,
+                torch.device("cpu"),
+                exact_tap_bonus=value,
+            )

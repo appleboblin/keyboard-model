@@ -26,7 +26,11 @@ taps carry none.
 
 HeliBoard's space is what pressing space alone would commit: the autocorrection
 logged just after the commit, or the typed word when it was committed as typed.
-A word picked from the suggestion strip is counted as a HeliBoard miss.
+A word picked from the suggestion strip is counted as a HeliBoard miss.  The
+report breaks down breaks by reason and prints n/a for the already-right top-3
+column.  ``--exact-tap-bonus`` adds a search-time log-probability bonus to the
+word spelled by the taps' nearest letters; ``--tap-temperature`` overrides the
+tap blend temperature for the run.
 """
 
 from __future__ import annotations
@@ -37,15 +41,16 @@ import json
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .data import blend_tap_tokens
 from .evaluate import make_prompt
 from .llama_backend import (
     LETTERS_INFO_NAME,
+    TOKEN_ATTR_BYTE,
     GgufTokenizer,
     LlamaRunner,
     LlamaWordSearch,
@@ -66,6 +71,16 @@ MAX_TAPS = 24  # EnglishTapMapper.MAX_TAPS
 MAX_WORD_TOKENS = 12  # EnglishModel.MAX_WORD_TOKENS
 GROUP_RIGHT = "typed word already right"
 GROUP_DIFFERS = "typed word differs"
+BREAK_UNPRODUCIBLE = "right word can't be produced by the model"
+BREAK_ONE_LETTER = "right word one letter away from model top 1"
+BREAK_LONGER = "model top 1 is a longer completion of the typed word"
+BREAK_OTHER = "other"
+BREAK_REASONS = (
+    BREAK_UNPRODUCIBLE,
+    BREAK_ONE_LETTER,
+    BREAK_LONGER,
+    BREAK_OTHER,
+)
 
 
 @dataclass(frozen=True)
@@ -506,6 +521,60 @@ def normalize_model_words(words: Sequence[str], typed_text: str) -> list[str]:
     return normalized
 
 
+def _one_edit_away(first: str, second: str) -> bool:
+    """Whether two words differ by one insert, delete, substitute or swap."""
+    first = first.lower()
+    second = second.lower()
+    if first == second or abs(len(first) - len(second)) > 1:
+        return False
+    if len(first) == len(second):
+        differences = [
+            index
+            for index in range(len(first))
+            if first[index] != second[index]
+        ]
+        if len(differences) == 1:
+            return True
+        if len(differences) == 2:
+            left, right = differences
+            return (
+                right == left + 1
+                and first[left] == second[right]
+                and first[right] == second[left]
+            )
+        return False
+    shorter, longer = (
+        (first, second) if len(first) < len(second) else (second, first)
+    )
+    index = 0
+    skipped = False
+    for character in longer:
+        if index < len(shorter) and shorter[index] == character:
+            index += 1
+        elif skipped:
+            return False
+        else:
+            skipped = True
+    return True
+
+
+def break_reason(
+    case: Case,
+    model_top1: str,
+    can_produce: Callable[[str], bool] | None = None,
+) -> str:
+    """Why a break happened: the model top 1 missed a right word HeliBoard kept."""
+    if can_produce is not None and not can_produce(case.right):
+        return BREAK_UNPRODUCIBLE
+    typed = case.commit.typed_text.lower()
+    top = model_top1.lower()
+    if typed and top.startswith(typed) and len(top) > len(typed):
+        return BREAK_LONGER
+    if top and _one_edit_away(case.right, top):
+        return BREAK_ONE_LETTER
+    return BREAK_OTHER
+
+
 @dataclass
 class GroupTally:
     words: int = 0
@@ -516,8 +585,17 @@ class GroupTally:
     model_top3: int = 0
     fixes: int = 0
     breaks: int = 0
+    break_reasons: dict[str, int] = field(
+        default_factory=lambda: {reason: 0 for reason in BREAK_REASONS}
+    )
 
-    def add(self, case: Case, guesses: Sequence[str], heliboard_scored: bool) -> None:
+    def add(
+        self,
+        case: Case,
+        guesses: Sequence[str],
+        heliboard_scored: bool,
+        can_produce: Callable[[str], bool] | None = None,
+    ) -> None:
         right = case.right.lower()
         top = tuple(guesses[:3])
         model_top1 = bool(top) and top[0].lower() == right
@@ -539,13 +617,22 @@ class GroupTally:
             self.fixes += 1
         elif not model_top1 and heliboard_right:
             self.breaks += 1
+            reason = break_reason(
+                case, top[0] if top else "", can_produce
+            )
+            self.break_reasons[reason] += 1
 
 
 class Tally:
     """Counts split by whether the typed word was already the right word."""
 
-    def __init__(self, heliboard_before: int | None = None) -> None:
+    def __init__(
+        self,
+        heliboard_before: int | None = None,
+        can_produce: Callable[[str], bool] | None = None,
+    ) -> None:
         self.heliboard_before = heliboard_before
+        self.can_produce = can_produce
         self.groups = {
             GROUP_RIGHT: GroupTally(),
             GROUP_DIFFERS: GroupTally(),
@@ -559,8 +646,8 @@ class Tally:
             self.heliboard_before is None
             or case.commit.time_ms < self.heliboard_before
         )
-        group.add(case, guesses, heliboard_scored)
-        self.total.add(case, guesses, heliboard_scored)
+        group.add(case, guesses, heliboard_scored, self.can_produce)
+        self.total.add(case, guesses, heliboard_scored, self.can_produce)
 
 
 class ModelScorer:
@@ -572,10 +659,17 @@ class ModelScorer:
         layout: Layout,
         tap_config: TapConfig,
         threads: int | None = None,
+        exact_tap_bonus: float = 0.0,
+        tap_temperature: float | None = None,
     ) -> None:
         model_path = Path(model_path)
         if not model_path.is_file():
             raise FileNotFoundError(f"no model at {model_path}")
+        if tap_temperature is not None:
+            temperature = float(tap_temperature)
+            if not (temperature > 0.0 and temperature < float("inf")):
+                raise ValueError("tap temperature must be positive and finite")
+            tap_config = replace(tap_config, blend_temperature=temperature)
         directory = model_path.parent
         info_path = directory / LETTERS_INFO_NAME
         if not info_path.is_file():
@@ -597,6 +691,7 @@ class ModelScorer:
                 self.tokenizer,
                 self.letters,
                 max_word_tokens=MAX_WORD_TOKENS,
+                exact_tap_bonus=exact_tap_bonus,
             )
         except BaseException:
             self.runner.close()
@@ -625,6 +720,34 @@ class ModelScorer:
         prompt = make_prompt(self.tokenizer, context_ids, tap_ids, tap_weights)
         return self.search.words([prompt], top=3)[0]
 
+    def can_produce(self, word: str) -> bool:
+        """Whether the model's word search can spell ``word`` as a whole word.
+
+        Its tokenization must fit the 12-piece cap, start with a word-initial
+        piece the search allows, continue only with allowed pieces, and use
+        no byte-fallback piece (a byte the general model's vocabulary never
+        saw).
+        """
+        if not word:
+            return False
+        token_ids = [int(value) for value in self.tokenizer.encode(word)]
+        if not token_ids or len(token_ids) > MAX_WORD_TOKENS:
+            return False
+        if not bool(self.search.start_mask[token_ids[0]]):
+            return False
+        if not all(
+            bool(self.search.continue_mask[token_id])
+            for token_id in token_ids[1:]
+        ):
+            return False
+        if any(
+            self.runner.token_attr(token_id) & TOKEN_ATTR_BYTE
+            for token_id in token_ids
+        ):
+            return False
+        decoded = self.tokenizer.decode(token_ids).strip()
+        return decoded.lower() == word.strip().lower()
+
 
 @dataclass(frozen=True)
 class BenchResult:
@@ -633,6 +756,8 @@ class BenchResult:
     heliboard_before: int | None
     elapsed_seconds: float
     searches: int
+    exact_tap_bonus: float = 0.0
+    tap_temperature: float | None = None
 
 
 def _heliboard_right(case: Case) -> bool:
@@ -670,25 +795,54 @@ def run_bench(
     threads: int | None = None,
     layout: Layout | None = None,
     tap_config: TapConfig | None = None,
+    exact_tap_bonus: float = 0.0,
+    tap_temperature: float | None = None,
 ) -> BenchResult:
     layout = layout or load_layout(DEFAULT_LAYOUT)
     tap_config = tap_config or load_tap_config(DEFAULT_CONFIG)
+    try:
+        bonus = float(exact_tap_bonus)
+    except (TypeError, ValueError):
+        raise ValueError("exact-tap bonus must be a number") from None
+    if not (0.0 <= bonus < float("inf")):
+        raise ValueError("exact-tap bonus must be nonnegative and finite")
+    if tap_temperature is not None:
+        try:
+            temperature = float(tap_temperature)
+        except (TypeError, ValueError):
+            raise ValueError("tap temperature must be a number") from None
+        if not (0.0 < temperature < float("inf")):
+            raise ValueError("tap temperature must be positive and finite")
+    else:
+        temperature = None
     model_path = Path(model_path)
     if not model_path.is_file():
         raise FileNotFoundError(f"no model at {model_path}")
     if not (model_path.parent / LETTERS_INFO_NAME).is_file():
         raise FileNotFoundError(f"no {LETTERS_INFO_NAME} next to {model_path}")
     cases, skipped = build_cases(load_log(db_path), layout)
-    tally = Tally(heliboard_before)
     elapsed = 0.0
     examples = None
     if examples_path is not None:
         examples = Path(examples_path).open("w", encoding="utf-8")
     try:
         scorer = (
-            ModelScorer(model_path, layout, tap_config, threads=threads)
+            ModelScorer(
+                model_path,
+                layout,
+                tap_config,
+                threads=threads,
+                exact_tap_bonus=bonus,
+                tap_temperature=temperature,
+            )
             if cases
             else None
+        )
+        tally = Tally(
+            heliboard_before,
+            can_produce=getattr(scorer, "can_produce", None)
+            if scorer is not None
+            else None,
         )
         try:
             for case in cases:
@@ -724,6 +878,8 @@ def run_bench(
         heliboard_before=heliboard_before,
         elapsed_seconds=elapsed,
         searches=len(cases),
+        exact_tap_bonus=bonus,
+        tap_temperature=temperature,
     )
 
 
@@ -797,7 +953,9 @@ def format_report(result: BenchResult) -> str:
                 str(group.words),
                 _fraction(group.heliboard_right, group.heliboard_words),
                 _fraction(group.model_top1, group.words),
-                _fraction(group.model_top3, group.words),
+                "n/a"
+                if name == GROUP_RIGHT
+                else _fraction(group.model_top3, group.words),
                 str(group.fixes),
                 str(group.breaks),
             ]
@@ -837,6 +995,46 @@ def format_report(result: BenchResult) -> str:
         "Fixes/Breaks compare the model's top word with HeliBoard's space "
         "on the HeliBoard-scored words only."
     )
+    if result.exact_tap_bonus or result.tap_temperature is not None:
+        options = []
+        if result.exact_tap_bonus:
+            options.append(f"exact-tap bonus {result.exact_tap_bonus:g}")
+        if result.tap_temperature is not None:
+            options.append(f"tap blend temperature {result.tap_temperature:g}")
+        lines.append("Search options: " + ", ".join(options))
+    lines.append("")
+    lines.append("Breaks by reason:")
+    reason_headers = ["Reason", GROUP_RIGHT, GROUP_DIFFERS, "all"]
+    reason_rows = [
+        [
+            reason,
+            str(tally.groups[GROUP_RIGHT].break_reasons[reason]),
+            str(tally.groups[GROUP_DIFFERS].break_reasons[reason]),
+            str(tally.total.break_reasons[reason]),
+        ]
+        for reason in BREAK_REASONS
+    ]
+    reason_widths = [
+        max(len(row[column]) for row in [reason_headers, *reason_rows])
+        for column in range(len(reason_headers))
+    ]
+
+    def format_reason_row(row: Sequence[str]) -> str:
+        cells = []
+        for index, cell in enumerate(row):
+            if index == 0:
+                cells.append(cell.ljust(reason_widths[index]))
+            else:
+                cells.append(cell.rjust(reason_widths[index]))
+        return "  ".join(cells)
+
+    lines.append(format_reason_row(reason_headers))
+    lines.append(
+        format_reason_row(["-" * width for width in reason_widths])
+    )
+    for row in reason_rows:
+        lines.append(format_reason_row(row))
+    lines.append("")
     if result.searches:
         ms_per_word = 1000.0 * result.elapsed_seconds / result.searches
         lines.append(
@@ -861,6 +1059,14 @@ def format_report(result: BenchResult) -> str:
         "- Backspaced-and-retyped words are skipped rather than reconstructed, "
         "because the log has no delete rows. Logging backspaces in HeliBoard "
         "would fix that later."
+    )
+    lines.append(
+        "- A break's right word can't be produced when it is over 12 model "
+        "pieces, uses a piece the search cannot start or continue with, or "
+        "needs a byte-fallback piece (a word the general vocabulary did not "
+        "include). A longer completion extends the typed word; otherwise one "
+        "letter away counts an insertion, deletion, substitution or adjacent "
+        "swap."
     )
     return "\n".join(lines)
 
@@ -895,6 +1101,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="llama.cpp CPU threads (default: llama_backend's default)",
     )
+    parser.add_argument(
+        "--exact-tap-bonus",
+        type=float,
+        default=0.0,
+        metavar="LOGPROB",
+        help="log-probability bonus for a finished word equal to the taps' nearest letters",
+    )
+    parser.add_argument(
+        "--tap-temperature",
+        type=float,
+        default=None,
+        metavar="T",
+        help="override the tap blend temperature for this run (config default: 1.0)",
+    )
     return parser.parse_args(argv)
 
 
@@ -906,6 +1126,8 @@ def main(argv: list[str] | None = None) -> int:
         heliboard_before=args.heliboard_before,
         examples_path=args.examples,
         threads=args.threads,
+        exact_tap_bonus=args.exact_tap_bonus,
+        tap_temperature=args.tap_temperature,
     )
     print(format_report(result))
     return 0

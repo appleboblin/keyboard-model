@@ -35,6 +35,7 @@ LETTERS_INFO_NAME = "letter-embeddings.json"
 _SOURCE = Path(__file__).with_name("llama_taps.c")
 TOKEN_ATTR_UNKNOWN = 1 << 0
 TOKEN_ATTR_CONTROL = 1 << 3
+TOKEN_ATTR_BYTE = 1 << 5
 
 
 def write_letter_embeddings(state: dict[str, torch.Tensor], letter_token_ids: Sequence[int], directory: Path) -> Path:
@@ -490,10 +491,19 @@ class LlamaWordSearch(WordSearch):
         letters: dict[int, np.ndarray],
         beam: int = 4,
         max_word_tokens: int = 12,
+        exact_tap_bonus: float = 0.0,
     ) -> None:
         self.runner = runner
         self.letters = letters
-        self._init_search(tokenizer, runner.n_vocab, torch.device("cpu"), beam, max_word_tokens, bfloat16=False)
+        self._init_search(
+            tokenizer,
+            runner.n_vocab,
+            torch.device("cpu"),
+            beam,
+            max_word_tokens,
+            bfloat16=False,
+            exact_tap_bonus=exact_tap_bonus,
+        )
 
     def _tap_item(self, ids: Sequence[int], weights: Sequence[float]) -> np.ndarray:
         row = np.zeros(self.runner.n_embd, dtype=np.float32)
@@ -523,3 +533,13 @@ class LlamaWordSearch(WordSearch):
     def _last_logprobs(self, prompts: Sequence[Prompt], words: Sequence[Sequence[int]]) -> torch.Tensor:
         rows = [self.runner.logits(self._items(prompt, word)) for prompt, word in zip(prompts, words)]
         return torch.from_numpy(np.stack(rows)).float().log_softmax(-1)
+
+    def _word_logprob(self, prompt: Prompt, word: Sequence[int]) -> float:
+        tokens = [int(value) for value in word]
+        targets = (*tokens, self.tokenizer.eos_id)
+        total = 0.0
+        for index, target in enumerate(targets):
+            prefix = tuple(tokens[:index])
+            logprobs = self._last_logprobs([prompt], [prefix])[0]
+            total += float(logprobs[target])
+        return total

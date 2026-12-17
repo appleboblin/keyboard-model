@@ -361,3 +361,87 @@ def test_bench_log_scores_a_synthetic_log_through_the_q6_k_gguf(
         assert entry["model_top3_right"] == any(
             word.lower() == entry["right"].lower() for word in top
         )
+
+
+def test_llama_search_adds_the_exact_tap_bonus(loaded, runner, exported):
+    run, _ = exported
+    search = LlamaWordSearch(
+        runner, loaded.tokenizer, load_letter_embeddings(run / "gguf")
+    )
+    prompts = _tapped_prompts(loaded, 8)
+    chosen = None
+    for prompt in prompts:
+        exact = search._exact_tap_word(prompt)
+        if exact is None:
+            continue
+        ids = search._exact_word_ids(exact)
+        if ids is None:
+            continue
+        raw = search._word_logprob(prompt, ids)
+        if np.isfinite(raw):
+            chosen = (prompt, exact, raw)
+            break
+    assert chosen is not None
+    prompt, exact, raw = chosen
+    search.exact_tap_bonus = 100.0
+    entries = search.words_with_scores([prompt], top=3)[0]
+    assert entries[0][0].lower() == exact
+    assert entries[0][1] == pytest.approx(raw + 100.0, abs=0.05)
+
+
+def test_bench_log_exposes_the_exact_tap_bonus_and_prints_the_breakdown(
+    exported, tmp_path, capsys
+):
+    from keyboard_model import bench_log
+    from test_bench_log import make_log, word_letters
+
+    run, _ = exported
+    gguf = run / "gguf" / "model-q6_k.gguf"
+    database = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "the", "the", "I saw ", ["the"], 0),
+            (2_000, "en-US", "helo", "hello", "the ", ["helo", "hello"], 1),
+        ],
+        letters=[*word_letters(500, "the"), *word_letters(1_500, "helo")],
+    )
+    assert bench_log.main(
+        [
+            str(database),
+            "--model",
+            str(gguf),
+            "--threads",
+            "1",
+            "--exact-tap-bonus",
+            "1.5",
+            "--tap-temperature",
+            "0.75",
+        ]
+    ) == 0
+    out = capsys.readouterr().out
+    assert "Search options: exact-tap bonus 1.5, tap blend temperature 0.75" in out
+    assert "Breaks by reason:" in out
+    right_line = next(
+        line
+        for line in out.splitlines()
+        if line.startswith(bench_log.GROUP_RIGHT)
+    )
+    assert "n/a" in right_line
+
+
+def test_model_scorer_can_produce_checks_tokenization_and_search_masks(
+    exported, loaded
+):
+    from keyboard_model import bench_log
+
+    run, _ = exported
+    gguf = run / "gguf" / "model-q6_k.gguf"
+    with bench_log.ModelScorer(
+        gguf, loaded.layout, loaded.tap_config, threads=1
+    ) as scorer:
+        assert scorer.can_produce("the")
+        assert not scorer.can_produce("")
+        # More than the 12-piece word cap.
+        assert not scorer.can_produce("x" * 40)
+        # A byte-fallback word the model's word search cannot start.
+        assert not scorer.can_produce("🇬🇧")
