@@ -30,7 +30,10 @@ A word picked from the suggestion strip is counted as a HeliBoard miss.  The
 report breaks down breaks by reason and prints n/a for the already-right top-3
 column.  ``--exact-tap-bonus`` adds a search-time log-probability bonus to the
 word spelled by the taps' nearest letters; ``--tap-temperature`` overrides the
-tap blend temperature for the run.
+tap blend temperature for the run.  ``--dictionary`` reads a HeliBoard main
+binary dictionary and adds a gated-model table: known typed words (in the
+dictionary, or committed earlier with used_index -1) keep the typed word, and
+unknown ones use the model's top word.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ import bisect
 import json
 import re
 import sqlite3
+import struct
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -71,6 +75,17 @@ MAX_TAPS = 24  # EnglishTapMapper.MAX_TAPS
 MAX_WORD_TOKENS = 12  # EnglishModel.MAX_WORD_TOKENS
 GROUP_RIGHT = "typed word already right"
 GROUP_DIFFERS = "typed word differs"
+GROUP_KNOWN = "known typed word"
+GROUP_UNKNOWN = "unknown typed word"
+DICTIONARY_MAGIC = 0x9BC13AFE
+DICTIONARY_VERSION_202 = 202
+DICTIONARY_TERMINATOR = 0x1F
+DICTIONARY_HAS_MULTIPLE_CHARS = 0x20
+DICTIONARY_IS_TERMINAL = 0x10
+DICTIONARY_HAS_SHORTCUTS = 0x08
+DICTIONARY_HAS_BIGRAMS = 0x04
+DICTIONARY_IS_NOT_A_WORD = 0x02
+DICTIONARY_CHILDREN_ADDRESS_BYTES = {0x40: 1, 0x80: 2, 0xC0: 3}
 BREAK_UNPRODUCIBLE = "right word can't be produced by the model"
 BREAK_ONE_LETTER = "right word one letter away from model top 1"
 BREAK_LONGER = "model top 1 is a longer completion of the typed word"
@@ -145,6 +160,7 @@ class Case:
     taps: tuple[Tap, ...]
     heliboard_space: str | None
     picked_from_strip: bool
+    known: bool = False
 
 
 def is_english(language: str) -> bool:
@@ -287,6 +303,184 @@ def load_log(path: str | Path) -> LogData:
     return LogData(
         tuple(commits), tuple(letters), tuple(undos), tuple(autocorrections)
     )
+
+
+def _read_dictionary_string(
+    data: bytes | memoryview, pos: int, end: int, what: str
+) -> tuple[str, int]:
+    """Read a HeliBoard char-format string ending at 0x1f."""
+    characters = []
+    while pos < end:
+        first = data[pos]
+        pos += 1
+        if first < 0x20:
+            if first == DICTIONARY_TERMINATOR:
+                return "".join(characters), pos
+            if pos + 2 > end:
+                raise ValueError(f"{what}: truncated character")
+            code_point = (first << 16) | (data[pos] << 8) | data[pos + 1]
+            pos += 2
+        else:
+            code_point = first
+        characters.append(chr(code_point))
+    raise ValueError(f"{what}: unterminated string")
+
+
+def load_dictionary(path: str | Path) -> frozenset[str]:
+    """Read the lowercased words from a HeliBoard v202 main dictionary file."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"no HeliBoard dictionary at {path}")
+    data = path.read_bytes()
+    if len(data) < 12:
+        raise ValueError(f"{path} is too short to be a HeliBoard dictionary")
+    magic, version, _flags, header_size = struct.unpack_from(">IHHI", data, 0)
+    if magic != DICTIONARY_MAGIC:
+        raise ValueError(f"{path} is not a HeliBoard binary dictionary")
+    if version != DICTIONARY_VERSION_202:
+        raise ValueError(
+            f"{path} has HeliBoard dictionary format version {version}; "
+            f"only version {DICTIONARY_VERSION_202} is supported"
+        )
+    if header_size < 12 or header_size > len(data):
+        raise ValueError(f"{path} has an invalid dictionary header size")
+    attributes: dict[str, str] = {}
+    pos = 12
+    while pos < header_size:
+        key, pos = _read_dictionary_string(
+            data, pos, header_size, "dictionary header key"
+        )
+        value, pos = _read_dictionary_string(
+            data, pos, header_size, "dictionary header value"
+        )
+        attributes[key] = value
+    code_point_table = None
+    if "codePointTable" in attributes:
+        code_point_table = [ord(character) for character in attributes["codePointTable"]]
+
+    buffer = data[header_size:]
+    size = len(buffer)
+
+    def read_code_point(pos: int) -> tuple[int | None, int]:
+        if pos >= size:
+            raise ValueError("dictionary node is truncated")
+        first = buffer[pos]
+        pos += 1
+        if first < 0x20:
+            if first == DICTIONARY_TERMINATOR:
+                return None, pos
+            if pos + 2 > size:
+                raise ValueError("dictionary node character is truncated")
+            code_point = (first << 16) | (buffer[pos] << 8) | buffer[pos + 1]
+            return code_point, pos + 2
+        if code_point_table is not None:
+            index = first - 0x20
+            if index >= len(code_point_table):
+                raise ValueError("dictionary code point table is too short")
+            return code_point_table[index], pos
+        return first, pos
+
+    def read_string(pos: int) -> tuple[str, int]:
+        characters = []
+        while True:
+            code_point, pos = read_code_point(pos)
+            if code_point is None:
+                return "".join(characters), pos
+            characters.append(chr(code_point))
+
+    words: set[str] = set()
+    visited_arrays: set[int] = set()
+
+    def read_node_array(start: int, prefix: str) -> None:
+        if start in visited_arrays:
+            raise ValueError("dictionary node arrays form a cycle")
+        visited_arrays.add(start)
+        if start < 0 or start >= size:
+            raise ValueError("dictionary child array position is out of range")
+        pos = start
+        first = buffer[pos]
+        if first < 0x80:
+            node_count = first
+            pos += 1
+        else:
+            if pos + 1 >= size:
+                raise ValueError("dictionary node array is truncated")
+            node_count = ((first & 0x7F) << 8) | buffer[pos + 1]
+            pos += 2
+        for _ in range(node_count):
+            if pos >= size:
+                raise ValueError("dictionary node is truncated")
+            flags = buffer[pos]
+            pos += 1
+            if flags & DICTIONARY_HAS_MULTIPLE_CHARS:
+                characters, pos = read_string(pos)
+            else:
+                code_point, pos = read_code_point(pos)
+                characters = "" if code_point is None else chr(code_point)
+            word = prefix + characters
+            if flags & DICTIONARY_IS_TERMINAL:
+                if pos >= size:
+                    raise ValueError("dictionary node probability is truncated")
+                pos += 1  # frequency byte, not needed for membership
+                if not (flags & DICTIONARY_IS_NOT_A_WORD) and word:
+                    words.add(word.lower())
+            children = None
+            high_flags = flags & 0xC0
+            if high_flags:
+                base = pos
+                length = DICTIONARY_CHILDREN_ADDRESS_BYTES[high_flags]
+                if pos + length > size:
+                    raise ValueError("dictionary child address is truncated")
+                offset = 0
+                for _ in range(length):
+                    offset = (offset << 8) | buffer[pos]
+                    pos += 1
+                children = base + offset
+            if flags & DICTIONARY_HAS_SHORTCUTS:
+                if pos + 2 > size:
+                    raise ValueError("dictionary shortcut list is truncated")
+                shortcut_size = (buffer[pos] << 8) | buffer[pos + 1]
+                if shortcut_size < 2 or pos + shortcut_size > size:
+                    raise ValueError("dictionary shortcut list has an invalid size")
+                pos += shortcut_size
+            if flags & DICTIONARY_HAS_BIGRAMS:
+                while True:
+                    if pos >= size:
+                        raise ValueError("dictionary bigram list is truncated")
+                    bigram_flags = buffer[pos]
+                    pos += 1
+                    address_size = {0x00: 0, 0x10: 1, 0x20: 2, 0x30: 3}[
+                        bigram_flags & 0x30
+                    ]
+                    if pos + address_size > size:
+                        raise ValueError("dictionary bigram address is truncated")
+                    pos += address_size
+                    if not (bigram_flags & 0x80):
+                        break
+            if children is not None:
+                read_node_array(children, word)
+
+    read_node_array(0, "")
+    return frozenset(words)
+
+
+def known_typed_words(
+    commits: Sequence[LogCommit], dictionary_words: frozenset[str]
+) -> dict[int, bool]:
+    """Whether each commit's typed word was known before that commit.
+
+    A typed word is known if, ignoring case, it is in the dictionary or an
+    earlier commit in the log committed it with used_index -1 (typed and kept).
+    """
+    ordered = sorted(commits, key=lambda item: (item.time_ms, item.id))
+    committed_typed: set[str] = set()
+    known: dict[int, bool] = {}
+    for commit in ordered:
+        typed = commit.typed_text.lower()
+        known[commit.id] = typed in dictionary_words or typed in committed_typed
+        if commit.used_index == -1:
+            committed_typed.add(commit.committed_text.lower())
+    return known
 
 
 def assign_letters(
@@ -622,6 +816,38 @@ class GroupTally:
             )
             self.break_reasons[reason] += 1
 
+    def add_gated(
+        self,
+        case: Case,
+        guesses: Sequence[str],
+        heliboard_scored: bool,
+    ) -> None:
+        """Count the gated model: a known typed word keeps the typed word."""
+        right = case.right.lower()
+        top = tuple(guesses[:3])
+        gated_word = (
+            case.commit.typed_text if case.known else (top[0] if top else "")
+        )
+        model_top1 = bool(gated_word) and gated_word.lower() == right
+        model_top3 = any(word.lower() == right for word in top)
+        self.words += 1
+        self.model_top1 += int(model_top1)
+        self.model_top3 += int(model_top3)
+        if not heliboard_scored:
+            return
+        self.heliboard_words += 1
+        if case.picked_from_strip:
+            self.picked_from_strip += 1
+            heliboard_right = False
+        else:
+            space = case.heliboard_space
+            heliboard_right = space is not None and space.lower() == right
+        self.heliboard_right += int(heliboard_right)
+        if model_top1 and not heliboard_right:
+            self.fixes += 1
+        elif not model_top1 and heliboard_right:
+            self.breaks += 1
+
 
 class Tally:
     """Counts split by whether the typed word was already the right word."""
@@ -638,6 +864,11 @@ class Tally:
             GROUP_DIFFERS: GroupTally(),
         }
         self.total = GroupTally()
+        self.known_groups = {
+            GROUP_KNOWN: GroupTally(),
+            GROUP_UNKNOWN: GroupTally(),
+        }
+        self.known_total = GroupTally()
 
     def add(self, case: Case, guesses: Sequence[str]) -> None:
         typed_right = case.commit.typed_text.lower() == case.right.lower()
@@ -648,6 +879,9 @@ class Tally:
         )
         group.add(case, guesses, heliboard_scored, self.can_produce)
         self.total.add(case, guesses, heliboard_scored, self.can_produce)
+        known_group = self.known_groups[GROUP_KNOWN if case.known else GROUP_UNKNOWN]
+        known_group.add_gated(case, guesses, heliboard_scored)
+        self.known_total.add_gated(case, guesses, heliboard_scored)
 
 
 class ModelScorer:
@@ -758,6 +992,7 @@ class BenchResult:
     searches: int
     exact_tap_bonus: float = 0.0
     tap_temperature: float | None = None
+    dictionary_path: Path | None = None
 
 
 def _heliboard_right(case: Case) -> bool:
@@ -797,6 +1032,7 @@ def run_bench(
     tap_config: TapConfig | None = None,
     exact_tap_bonus: float = 0.0,
     tap_temperature: float | None = None,
+    dictionary_path: str | Path | None = None,
 ) -> BenchResult:
     layout = layout or load_layout(DEFAULT_LAYOUT)
     tap_config = tap_config or load_tap_config(DEFAULT_CONFIG)
@@ -820,7 +1056,15 @@ def run_bench(
         raise FileNotFoundError(f"no model at {model_path}")
     if not (model_path.parent / LETTERS_INFO_NAME).is_file():
         raise FileNotFoundError(f"no {LETTERS_INFO_NAME} next to {model_path}")
-    cases, skipped = build_cases(load_log(db_path), layout)
+    dictionary = Path(dictionary_path) if dictionary_path is not None else None
+    dictionary_words = load_dictionary(dictionary) if dictionary is not None else None
+    data = load_log(db_path)
+    cases, skipped = build_cases(data, layout)
+    if dictionary_words is not None:
+        known = known_typed_words(data.commits, dictionary_words)
+        cases = [
+            replace(case, known=known[case.commit.id]) for case in cases
+        ]
     elapsed = 0.0
     examples = None
     if examples_path is not None:
@@ -880,6 +1124,7 @@ def run_bench(
         searches=len(cases),
         exact_tap_bonus=bonus,
         tap_temperature=temperature,
+        dictionary_path=dictionary,
     )
 
 
@@ -991,6 +1236,75 @@ def format_report(result: BenchResult) -> str:
     for row in rows:
         lines.append(format_row(row))
     lines.append("")
+    if result.dictionary_path is not None:
+        gated_headers = [
+            "Group",
+            "Words",
+            "HeliBoard's space right",
+            "Gated model top 1 right",
+            "Model top 3 right",
+            "Fixes",
+            "Breaks",
+        ]
+        gated_rows = []
+        for name in (GROUP_KNOWN, GROUP_UNKNOWN):
+            group = tally.known_groups[name]
+            gated_rows.append(
+                [
+                    name,
+                    str(group.words),
+                    _fraction(group.heliboard_right, group.heliboard_words),
+                    _fraction(group.model_top1, group.words),
+                    _fraction(group.model_top3, group.words),
+                    str(group.fixes),
+                    str(group.breaks),
+                ]
+            )
+        gated_total = tally.known_total
+        gated_rows.append(
+            [
+                "gated model total",
+                str(gated_total.words),
+                _fraction(
+                    gated_total.heliboard_right, gated_total.heliboard_words
+                ),
+                _fraction(gated_total.model_top1, gated_total.words),
+                _fraction(gated_total.model_top3, gated_total.words),
+                str(gated_total.fixes),
+                str(gated_total.breaks),
+            ]
+        )
+        gated_widths = [
+            max(len(row[column]) for row in [gated_headers, *gated_rows])
+            for column in range(len(gated_headers))
+        ]
+
+        def format_gated_row(row: Sequence[str]) -> str:
+            cells = []
+            for index, cell in enumerate(row):
+                if index == 0:
+                    cells.append(cell.ljust(gated_widths[index]))
+                else:
+                    cells.append(cell.rjust(gated_widths[index]))
+            return "  ".join(cells)
+
+        lines.append("Gated model by typed-word knowledge:")
+        lines.append(format_gated_row(gated_headers))
+        lines.append(
+            format_gated_row(["-" * width for width in gated_widths])
+        )
+        for row in gated_rows:
+            lines.append(format_gated_row(row))
+        lines.append("")
+        lines.append(
+            "Known typed words are in the dictionary (ignoring case) or were "
+            "committed earlier in the log with used_index -1; the gated model "
+            "keeps them. Unknown typed words use the model's top word. Model top "
+            "3 right is the ungated model's top 3. Gated Fixes/Breaks compare "
+            "the gated top word with HeliBoard's space on the HeliBoard-scored "
+            "words only."
+        )
+        lines.append("")
     lines.append(
         "Fixes/Breaks compare the model's top word with HeliBoard's space "
         "on the HeliBoard-scored words only."
@@ -1096,6 +1410,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="write per-word examples there (keep it in ~/keyboard-model-private/)",
     )
     parser.add_argument(
+        "--dictionary",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "HeliBoard main binary dictionary (for example main_en-US.dict) to "
+            "mark known typed words and add the gated-model table"
+        ),
+    )
+    parser.add_argument(
         "--threads",
         type=int,
         default=None,
@@ -1128,6 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
         threads=args.threads,
         exact_tap_bonus=args.exact_tap_bonus,
         tap_temperature=args.tap_temperature,
+        dictionary_path=args.dictionary,
     )
     print(format_report(result))
     return 0
