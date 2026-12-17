@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import random
 import re
@@ -112,9 +113,18 @@ class WordSearch:
         beam: int = 4,
         max_word_tokens: int = 12,
         bfloat16: bool | None = None,
+        exact_tap_bonus: float = 0.0,
     ) -> None:
         self.model = model
-        self._init_search(tokenizer, model.config.vocab_size, device, beam, max_word_tokens, bfloat16)
+        self._init_search(
+            tokenizer,
+            model.config.vocab_size,
+            device,
+            beam,
+            max_word_tokens,
+            bfloat16,
+            exact_tap_bonus=exact_tap_bonus,
+        )
 
     def _init_search(
         self,
@@ -124,11 +134,20 @@ class WordSearch:
         beam: int,
         max_word_tokens: int,
         bfloat16: bool | None,
+        exact_tap_bonus: float = 0.0,
     ) -> None:
         """Everything but the model: shared with the llama.cpp search."""
         self.tokenizer = tokenizer
         self.device = device
         self.beam = beam
+        if not math.isfinite(exact_tap_bonus) or exact_tap_bonus < 0.0:
+            raise ValueError("exact_tap_bonus must be finite and not negative")
+        self.exact_tap_bonus = float(exact_tap_bonus)
+        self.max_word_tokens = int(max_word_tokens)
+        self._letter_by_token = {
+            int(token): chr(ord("a") + index)
+            for index, token in enumerate(tokenizer.letter_token_ids)
+        }
         # One more step than the longest word, for the end token.
         self.max_tokens = max_word_tokens + 1
         # Score in the precision the run trained in: bf16 on the GPU unless
@@ -224,12 +243,97 @@ class WordSearch:
                         continue
                     live.append((example, word, score))
         return [
-            [
-                (word, float(done[word]))
-                for word in sorted(done, key=done.__getitem__, reverse=True)[:top]
-            ]
-            for done in finished
+            self._ranked_finished(prompt, done, top)
+            for prompt, done in zip(prompts, finished)
         ]
+
+    def _exact_tap_word(self, prompt: Prompt) -> str | None:
+        """The word spelled by the nearest letter of each tap, if any."""
+        if not prompt.tap_ids:
+            return None
+        letters: list[str] = []
+        for tap_index, row in enumerate(prompt.tap_ids):
+            if not row:
+                return None
+            weights = (
+                prompt.tap_weights[tap_index]
+                if tap_index < len(prompt.tap_weights)
+                and len(prompt.tap_weights[tap_index]) == len(row)
+                else ()
+            )
+            nearest = (
+                max(range(len(row)), key=lambda index: weights[index])
+                if weights
+                else 0
+            )
+            letter = self._letter_by_token.get(int(row[nearest]))
+            if letter is None:
+                return None
+            letters.append(letter)
+        return "".join(letters)
+
+    def _ranked_finished(
+        self, prompt: Prompt, done: dict[str, float], top: int
+    ) -> list[tuple[str, float]]:
+        """The best finished words, with the exact-tap bonus added before ranking."""
+        exact = self._exact_tap_word(prompt) if self.exact_tap_bonus else None
+        if exact is not None and not any(
+            word.lower() == exact for word in done
+        ):
+            ids = self._exact_word_ids(exact)
+            if ids is not None:
+                text = self.tokenizer.decode(ids).strip()
+                if text.lower() == exact:
+                    done[text] = max(
+                        done.get(text, float("-inf")),
+                        self._word_logprob(prompt, ids),
+                    )
+
+        def score(word: str) -> float:
+            value = done[word]
+            if exact is not None and word.lower() == exact:
+                value += self.exact_tap_bonus
+            return value
+
+        words = sorted(done, key=score, reverse=True)[:top]
+        return [(word, float(score(word))) for word in words]
+
+    def _exact_word_ids(self, exact: str) -> list[int] | None:
+        """The exact-tap word's token ids when the search could generate it."""
+        ids = [int(value) for value in self.tokenizer.encode(exact)]
+        if not ids or len(ids) > self.max_word_tokens:
+            return None
+        if not bool(self.start_mask[ids[0]]):
+            return None
+        if not all(bool(self.continue_mask[token]) for token in ids[1:]):
+            return None
+        return ids
+
+    @torch.no_grad()
+    def _word_logprob(self, prompt: Prompt, word: Sequence[int]) -> float:
+        """The model's log-probability of ``word`` and the end token after it."""
+        tokens = tuple(int(value) for value in word)
+        input_ids = prompt.input_ids + tokens
+        example = TrainingExample(
+            input_ids=input_ids,
+            labels=(IGNORE_INDEX,) * len(input_ids),
+            tap_ids=prompt.tap_ids,
+            tap_weights=prompt.tap_weights,
+            tap_positions=prompt.tap_positions,
+        )
+        batch = to_device(collate([example], self.tokenizer.pad_id), self.device)
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.bfloat16):
+            logits, _ = self.model(
+                batch["input_ids"],
+                tap_ids=batch["tap_ids"],
+                tap_weights=batch["tap_weights"],
+                tap_positions=batch["tap_positions"],
+                tap_mask=batch["tap_mask"],
+            )
+        start = len(prompt.input_ids) - 1
+        rows = logits[0, start : start + len(tokens) + 1].float().log_softmax(-1)
+        targets = (*tokens, self.tokenizer.eos_id)
+        return float(sum(float(rows[index, target]) for index, target in enumerate(targets)))
 
     def words(self, prompts: Sequence[Prompt], top: int = 3) -> list[list[str]]:
         """The ``top`` most likely whole words after each prompt."""
