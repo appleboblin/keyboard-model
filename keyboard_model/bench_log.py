@@ -28,15 +28,25 @@ HeliBoard's space is what pressing space alone would commit: the autocorrection
 logged just after the commit, or the typed word when it was committed as typed.
 A word picked from the suggestion strip is counted as a HeliBoard miss.  The
 report breaks down breaks by reason and prints n/a for the already-right top-3
-column.  ``--exact-tap-bonus`` adds a search-time log-probability bonus to the
-word spelled by the taps' nearest letters; ``--tap-temperature`` overrides the
-tap blend temperature for the run.  ``--dictionary`` reads a HeliBoard main
-binary dictionary and adds a gated-model table: known typed words (in the
-dictionary, restored by the same correction in 3 undos, or kept as typed in an
-earlier English commit) keep the typed word, and unknown ones use the model's
-top word.  A word known only from undos blocks just the undone correction,
-until 3 English strip picks of that correction for the typed word (commits
-without an autocorrection row) lift the block and reset its undo count.
+column.  It also compares the suggestion strip before and with the model on
+HeliBoard-scored commits: HeliBoard's strip is the three visible logged
+``offered`` entries, ``offered[1:4]`` (``offered[0]`` is the typed-word slot).
+The model strip keeps ``offered[1]`` first, then adds all new model words in
+model order, then the remaining ``offered[2:]``, ignoring case duplicates and
+cut to 3.  For next words, every English commit whose right word (after undos)
+is a word is scored from its 20 logged context characters with no taps; the
+report counts how often the right word is in the model's top 3 and how many
+commits were left out because their right word is not a word.
+``--exact-tap-bonus`` adds a
+search-time log-probability bonus to the word spelled by the taps' nearest
+letters; ``--tap-temperature`` overrides the tap blend temperature for the run.
+``--dictionary`` reads a HeliBoard main binary dictionary and adds a
+gated-model table: known typed words (in the dictionary, restored by the same
+correction in 3 undos, or kept as typed in an earlier English commit) keep the
+typed word, and unknown ones use the model's top word.  A word known only from
+undos blocks just the undone correction, until 3 English strip picks of that
+correction for the typed word (commits without an autocorrection row) lift the
+block and reset its undo count.
 """
 
 from __future__ import annotations
@@ -76,6 +86,7 @@ from .taps import (
 MAX_CONTEXT_TOKENS = 32  # ModelDictionary.MAX_CONTEXT_TOKENS
 MAX_TAPS = 24  # EnglishTapMapper.MAX_TAPS
 MAX_WORD_TOKENS = 12  # EnglishModel.MAX_WORD_TOKENS
+NEXT_WORD_CONTEXT_CHARS = 20  # context_before keeps 20 characters
 GROUP_RIGHT = "typed word already right"
 GROUP_DIFFERS = "typed word differs"
 GROUP_KNOWN = "known typed word"
@@ -767,6 +778,59 @@ def _has_only_initial_capital(word: str) -> bool:
     )
 
 
+def heliboard_strip(offered: Sequence[str]) -> tuple[str, ...]:
+    """HeliBoard's visible suggestion strip: offered[1:4].
+
+    offered[0] is the typed-word slot HeliBoard logs, not a strip word.
+    """
+    return tuple(offered[1:4])
+
+
+def model_strip(
+    offered: Sequence[str], model_words: Sequence[str]
+) -> tuple[str, ...]:
+    """The strip with the model, in HeliBoard PR #99's merge order.
+
+    HeliBoard's own choice (offered[1]) stays first, then all new model words
+    in model order, then the remaining offered[2:], ignoring case duplicates
+    and cut to 3.  Model words equal to the typed-word slot are dropped, as
+    Suggest drops them after capitalization.
+    """
+    strip: list[str] = []
+    seen: set[str] = set()
+
+    def add(word: str) -> None:
+        if not word:
+            return
+        key = word.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        strip.append(word)
+
+    if len(offered) > 1:
+        add(offered[1])
+    if offered and offered[0]:
+        seen.add(offered[0].lower())
+    for word in model_words:
+        add(word)
+    for word in offered[2:]:
+        add(word)
+    return tuple(strip[:3])
+
+
+def _strip_has_word(strip: Sequence[str], word: str) -> bool:
+    if not word:
+        return False
+    key = word.lower()
+    return any(item.lower() == key for item in strip)
+
+
+def _is_word(text: str) -> bool:
+    """Whether a committed right word is a word, not empty or emoji-only."""
+    return any(character.isalpha() for character in text)
+
+
 def normalize_model_words(words: Sequence[str], typed_text: str) -> list[str]:
     """The model's words as ModelDictionary and Suggest would offer them.
 
@@ -866,6 +930,10 @@ class GroupTally:
     model_top3: int = 0
     fixes: int = 0
     breaks: int = 0
+    heliboard_strip_right: int = 0
+    model_strip_right: int = 0
+    model_adds_right: int = 0
+    model_loses_right: int = 0
     break_reasons: dict[str, int] = field(
         default_factory=lambda: {reason: 0 for reason in BREAK_REASONS}
     )
@@ -887,6 +955,16 @@ class GroupTally:
         if not heliboard_scored:
             return
         self.heliboard_words += 1
+        heliboard_strip_words = heliboard_strip(case.commit.offered)
+        with_model_strip = model_strip(case.commit.offered, guesses)
+        heliboard_has_right = _strip_has_word(heliboard_strip_words, case.right)
+        model_has_right = _strip_has_word(with_model_strip, case.right)
+        self.heliboard_strip_right += int(heliboard_has_right)
+        self.model_strip_right += int(model_has_right)
+        if model_has_right and not heliboard_has_right:
+            self.model_adds_right += 1
+        elif heliboard_has_right and not model_has_right:
+            self.model_loses_right += 1
         if case.picked_from_strip:
             self.picked_from_strip += 1
             heliboard_right = False
@@ -963,6 +1041,21 @@ def gated_known(case: Case, guesses: Sequence[str]) -> bool:
     return bool(top) and top in case.undo_corrections
 
 
+@dataclass
+class NextWordTally:
+    """Counts for next words guessed from context alone, with no taps."""
+
+    commits: int = 0
+    top3: int = 0
+    left_out: int = 0
+
+    def add(self, right: str, guesses: Sequence[str]) -> None:
+        self.commits += 1
+        target = right.lower()
+        if target and any(word.lower() == target for word in guesses[:3]):
+            self.top3 += 1
+
+
 class Tally:
     """Counts split by whether the typed word was already the right word."""
 
@@ -983,6 +1076,7 @@ class Tally:
             GROUP_UNKNOWN: GroupTally(),
         }
         self.known_total = GroupTally()
+        self.next_words = NextWordTally()
 
     def add(self, case: Case, guesses: Sequence[str]) -> None:
         typed_right = case.commit.typed_text.lower() == case.right.lower()
@@ -1175,6 +1269,19 @@ def run_bench(
     dictionary_words = load_dictionary(dictionary) if dictionary is not None else None
     data = load_log(db_path)
     cases, skipped = build_cases(data, layout)
+    rights = right_words(data.commits, data.undos)
+    next_word_items: list[tuple[LogCommit, str]] = []
+    next_word_left_out = 0
+    for commit in sorted(
+        data.commits, key=lambda item: (item.time_ms, item.id)
+    ):
+        if not is_english(commit.language):
+            continue
+        right = rights[commit.id]
+        if not _is_word(right):
+            next_word_left_out += 1
+            continue
+        next_word_items.append((commit, right))
     if dictionary_words is not None:
         known = known_typed_words(
             data.commits,
@@ -1206,7 +1313,7 @@ def run_bench(
                 exact_tap_bonus=bonus,
                 tap_temperature=temperature,
             )
-            if cases
+            if cases or next_word_items
             else None
         )
         tally = Tally(
@@ -1215,6 +1322,7 @@ def run_bench(
             if scorer is not None
             else None,
         )
+        tally.next_words.left_out = next_word_left_out
         try:
             for case in cases:
                 started = time.perf_counter()
@@ -1237,6 +1345,16 @@ def run_bench(
                         )
                         + "\n"
                     )
+            for commit, right_word in next_word_items:
+                started = time.perf_counter()
+                if scorer is not None:
+                    next_guesses = scorer.guesses(
+                        commit.context_before[-NEXT_WORD_CONTEXT_CHARS:], ()
+                    )
+                else:
+                    next_guesses = []
+                elapsed += time.perf_counter() - started
+                tally.next_words.add(right_word, next_guesses)
         finally:
             if scorer is not None:
                 scorer.close()
@@ -1248,7 +1366,7 @@ def run_bench(
         skipped=skipped,
         heliboard_before=heliboard_before,
         elapsed_seconds=elapsed,
-        searches=len(cases),
+        searches=len(cases) + len(next_word_items),
         exact_tap_bonus=bonus,
         tap_temperature=temperature,
         dictionary_path=dictionary,
@@ -1486,6 +1604,69 @@ def format_report(result: BenchResult) -> str:
     for row in reason_rows:
         lines.append(format_reason_row(row))
     lines.append("")
+    lines.append("Strip comparison (HeliBoard-scored commits):")
+    strip_headers = [
+        "Group",
+        "Words",
+        "HeliBoard strip right",
+        "Model strip right",
+        "Model adds right word",
+        "Model loses right word",
+    ]
+    strip_rows = []
+    for name, group in (
+        (GROUP_RIGHT, tally.groups[GROUP_RIGHT]),
+        (GROUP_DIFFERS, tally.groups[GROUP_DIFFERS]),
+        ("all", tally.total),
+    ):
+        strip_words = group.heliboard_words
+        strip_rows.append(
+            [
+                name,
+                str(strip_words),
+                _fraction(group.heliboard_strip_right, strip_words),
+                _fraction(group.model_strip_right, strip_words),
+                _fraction(group.model_adds_right, strip_words),
+                _fraction(group.model_loses_right, strip_words),
+            ]
+        )
+    strip_widths = [
+        max(len(row[column]) for row in [strip_headers, *strip_rows])
+        for column in range(len(strip_headers))
+    ]
+
+    def format_strip_row(row: Sequence[str]) -> str:
+        cells = []
+        for index, cell in enumerate(row):
+            if index == 0:
+                cells.append(cell.ljust(strip_widths[index]))
+            else:
+                cells.append(cell.rjust(strip_widths[index]))
+        return "  ".join(cells)
+
+    lines.append(format_strip_row(strip_headers))
+    lines.append(
+        format_strip_row(["-" * width for width in strip_widths])
+    )
+    for row in strip_rows:
+        lines.append(format_strip_row(row))
+    lines.append("")
+    lines.append(
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    )
+    lines.append(
+        "Right word in model top 3: "
+        + _fraction(
+            tally.next_words.top3,
+            tally.next_words.commits,
+        )
+    )
+    lines.append(
+        "Left out (right word is not a word): "
+        f"{tally.next_words.left_out}"
+    )
+    lines.append("")
     if result.searches:
         ms_per_word = 1000.0 * result.elapsed_seconds / result.searches
         lines.append(
@@ -1518,6 +1699,26 @@ def format_report(result: BenchResult) -> str:
         "include). A longer completion extends the typed word; otherwise one "
         "letter away counts an insertion, deletion, substitution or adjacent "
         "swap."
+    )
+    lines.append(
+        "- The strip comparison counts only HeliBoard-scored commits. "
+        "HeliBoard's strip is the three visible logged offered entries, "
+        "offered[1:4] (offered[0] is the typed-word slot). The strip with the "
+        "model follows HeliBoard's merge order: offered[1] first, then all new "
+        "model words in model order, then the remaining offered[2:], ignoring "
+        "case duplicates and cut to 3. A user-history word that matches the "
+        "typed word stays ahead of the model on the phone, but the log can't "
+        "tell which offered words came from history, so the model strip here "
+        "can't move one ahead. Model adds right word means the right word is "
+        "on the model strip but not HeliBoard's; model loses right word is "
+        "the reverse."
+    )
+    lines.append(
+        "- Next-word hits count English commits whose right word (after "
+        "undos) contains a letter, with no taps and the 20 logged context "
+        "characters, matching the right word against the model's top 3 "
+        "ignoring case. Commits with an empty or emoji right word are left "
+        "out rather than counted as misses."
     )
     return "\n".join(lines)
 
