@@ -46,7 +46,13 @@ correction in 3 undos, or kept as typed in an earlier English commit) keep the
 typed word, and unknown ones use the model's top word.  A word known only from
 undos blocks just the undone correction, until 3 English strip picks of that
 correction for the typed word (commits without an autocorrection row) lift the
-block and reset its undo count.
+block and reset its undo count.  ``--agreement`` adds a table on
+HeliBoard-scored words comparing HeliBoard's space with two vetoed versions:
+veto keeps a HeliBoard autocorrection only when the model's top word equals it
+(ignoring case) and otherwise keeps the typed word; veto + typed close also
+keeps the typed word when the model scores it at least 1/2.5 of its top
+word's probability.  It also counts vetoed autocorrections and how many were
+right or wrong.
 """
 
 from __future__ import annotations
@@ -54,6 +60,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import json
+import math
 import re
 import sqlite3
 import struct
@@ -64,7 +71,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from .data import blend_tap_tokens
-from .evaluate import make_prompt
+from .evaluate import Prompt, make_prompt
 from .llama_backend import (
     LETTERS_INFO_NAME,
     TOKEN_ATTR_BYTE,
@@ -110,6 +117,7 @@ BREAK_REASONS = (
     BREAK_LONGER,
     BREAK_OTHER,
 )
+TYPED_CLOSE_RATIO = 2.5  # FUTO's LanguageModel.kt: typed * 2.5 >= top
 
 
 @dataclass(frozen=True)
@@ -176,6 +184,7 @@ class Case:
     picked_from_strip: bool
     known: bool = False
     undo_corrections: frozenset[str] = frozenset()
+    heliboard_autocorrected: bool = False
 
 
 def is_english(language: str) -> bool:
@@ -762,6 +771,7 @@ def build_cases(
                 taps=taps,
                 heliboard_space=heliboard_space,
                 picked_from_strip=picked_from_strip,
+                heliboard_autocorrected=autocorrection is not None,
             )
         )
     return cases, SkipCounts(
@@ -1056,6 +1066,86 @@ class NextWordTally:
             self.top3 += 1
 
 
+def typed_word_close(
+    top_score: float | None, typed_score: float | None
+) -> bool:
+    """FUTO's rule: typed word at least 1/2.5 of the top word's probability."""
+    if top_score is None or typed_score is None:
+        return False
+    if not (math.isfinite(top_score) and math.isfinite(typed_score)):
+        return False
+    return typed_score - top_score >= -math.log(TYPED_CLOSE_RATIO)
+
+
+@dataclass
+class AgreementEntry:
+    words: int = 0
+    right: int = 0
+    fixes: int = 0
+    breaks: int = 0
+    vetoed: int = 0
+    vetoed_right: int = 0
+    vetoed_wrong: int = 0
+
+    def add_result(self, result: str | None, case: Case) -> None:
+        self.words += 1
+        right = result is not None and result.lower() == case.right.lower()
+        self.right += int(right)
+        heliboard_right = _heliboard_right(case)
+        if right and not heliboard_right:
+            self.fixes += 1
+        elif not right and heliboard_right:
+            self.breaks += 1
+
+
+@dataclass
+class AgreementTally:
+    """HeliBoard's space against versions that defer to the model."""
+
+    heliboard: AgreementEntry = field(default_factory=AgreementEntry)
+    veto: AgreementEntry = field(default_factory=AgreementEntry)
+    veto_typed_close: AgreementEntry = field(default_factory=AgreementEntry)
+
+    def add(
+        self,
+        case: Case,
+        guesses: Sequence[str],
+        heliboard_scored: bool,
+        scores: Sequence[float] = (),
+        typed_score: float | None = None,
+    ) -> None:
+        if not heliboard_scored:
+            return
+        space = None if case.picked_from_strip else case.heliboard_space
+        self.heliboard.add_result(space, case)
+        top = guesses[0] if guesses else ""
+        top_score = float(scores[0]) if scores else None
+        close = typed_word_close(top_score, typed_score)
+        correction = case.heliboard_space or ""
+        agrees = (
+            case.heliboard_autocorrected
+            and bool(top)
+            and top.lower() == correction.lower()
+        )
+        for entry, use_typed_close in (
+            (self.veto, False),
+            (self.veto_typed_close, True),
+        ):
+            if not case.heliboard_autocorrected:
+                result = space
+                vetoed = False
+            else:
+                vetoed = not agrees or (use_typed_close and close)
+                result = case.commit.typed_text if vetoed else correction
+            entry.add_result(result, case)
+            if vetoed:
+                entry.vetoed += 1
+                if correction.lower() == case.right.lower():
+                    entry.vetoed_right += 1
+                else:
+                    entry.vetoed_wrong += 1
+
+
 class Tally:
     """Counts split by whether the typed word was already the right word."""
 
@@ -1063,6 +1153,7 @@ class Tally:
         self,
         heliboard_before: int | None = None,
         can_produce: Callable[[str], bool] | None = None,
+        agreement: bool = False,
     ) -> None:
         self.heliboard_before = heliboard_before
         self.can_produce = can_produce
@@ -1077,8 +1168,16 @@ class Tally:
         }
         self.known_total = GroupTally()
         self.next_words = NextWordTally()
+        self.agreement = AgreementTally() if agreement else None
 
-    def add(self, case: Case, guesses: Sequence[str]) -> None:
+    def add(
+        self,
+        case: Case,
+        guesses: Sequence[str],
+        *,
+        scores: Sequence[float] = (),
+        typed_score: float | None = None,
+    ) -> None:
         typed_right = case.commit.typed_text.lower() == case.right.lower()
         group = self.groups[GROUP_RIGHT if typed_right else GROUP_DIFFERS]
         heliboard_scored = (
@@ -1091,6 +1190,10 @@ class Tally:
         known_group = self.known_groups[GROUP_KNOWN if known else GROUP_UNKNOWN]
         known_group.add_gated(case, guesses, heliboard_scored, known)
         self.known_total.add_gated(case, guesses, heliboard_scored, known)
+        if self.agreement is not None:
+            self.agreement.add(
+                case, guesses, heliboard_scored, scores, typed_score
+            )
 
 
 class ModelScorer:
@@ -1149,9 +1252,7 @@ class ModelScorer:
     def __exit__(self, *args: object) -> None:
         self.close()
 
-    def guesses(
-        self, context_before: str, taps: Sequence[Tap]
-    ) -> list[str]:
+    def _prompt(self, context_before: str, taps: Sequence[Tap]) -> Prompt:
         # ModelDictionary trims trailing spaces before tokenizing and keeps
         # its last 32 context tokens, then feeds the first 24 taps.
         context_ids = self.runner.tokenize(context_before.rstrip(" "))
@@ -1160,8 +1261,39 @@ class ModelScorer:
         tap_ids, tap_weights = blend_tap_tokens(
             taps[:MAX_TAPS], self.layout, self.tap_config, self.tokenizer
         )
-        prompt = make_prompt(self.tokenizer, context_ids, tap_ids, tap_weights)
+        return make_prompt(self.tokenizer, context_ids, tap_ids, tap_weights)
+
+    def guesses(
+        self, context_before: str, taps: Sequence[Tap]
+    ) -> list[str]:
+        prompt = self._prompt(context_before, taps)
         return self.search.words([prompt], top=3)[0]
+
+    def guesses_with_scores(
+        self, context_before: str, taps: Sequence[Tap], typed_text: str
+    ) -> tuple[list[str], list[float], float | None]:
+        """Top words with beam log-scores, and the typed word's log-score.
+
+        The typed word's beam score is used when it is among the top words;
+        otherwise the existing word-scoring path scores it as a whole word.
+        """
+        prompt = self._prompt(context_before, taps)
+        entries = self.search.words_with_scores([prompt], top=3)[0]
+        words = [word for word, _ in entries]
+        scores = [float(score) for _, score in entries]
+        typed_key = typed_text.lower()
+        typed_score = next(
+            (
+                float(score)
+                for word, score in entries
+                if word.lower() == typed_key
+            ),
+            None,
+        )
+        if typed_score is None:
+            score = self.search.score_word(prompt, typed_text)
+            typed_score = None if score is None else float(score)
+        return words, scores, typed_score
 
     def can_produce(self, word: str) -> bool:
         """Whether the model's word search can spell ``word`` as a whole word.
@@ -1242,6 +1374,7 @@ def run_bench(
     exact_tap_bonus: float = 0.0,
     tap_temperature: float | None = None,
     dictionary_path: str | Path | None = None,
+    agreement: bool = False,
 ) -> BenchResult:
     layout = layout or load_layout(DEFAULT_LAYOUT)
     tap_config = tap_config or load_tap_config(DEFAULT_CONFIG)
@@ -1321,22 +1454,41 @@ def run_bench(
             can_produce=getattr(scorer, "can_produce", None)
             if scorer is not None
             else None,
+            agreement=agreement,
         )
         tally.next_words.left_out = next_word_left_out
         try:
             for case in cases:
                 started = time.perf_counter()
+                scores: Sequence[float] = ()
+                typed_score: float | None = None
                 if scorer is not None:
-                    raw_guesses = scorer.guesses(
-                        case.commit.context_before, case.taps
-                    )
+                    if agreement and hasattr(scorer, "guesses_with_scores"):
+                        (
+                            raw_guesses,
+                            scores,
+                            typed_score,
+                        ) = scorer.guesses_with_scores(
+                            case.commit.context_before,
+                            case.taps,
+                            case.commit.typed_text,
+                        )
+                    else:
+                        raw_guesses = scorer.guesses(
+                            case.commit.context_before, case.taps
+                        )
                     guesses = normalize_model_words(
                         raw_guesses, case.commit.typed_text
                     )
                 else:
                     guesses = []
                 elapsed += time.perf_counter() - started
-                tally.add(case, guesses)
+                tally.add(
+                    case,
+                    guesses,
+                    scores=scores,
+                    typed_score=typed_score,
+                )
                 if examples is not None:
                     examples.write(
                         json.dumps(
@@ -1481,6 +1633,56 @@ def format_report(result: BenchResult) -> str:
     for row in rows:
         lines.append(format_row(row))
     lines.append("")
+    if tally.agreement is not None:
+        agreement = tally.agreement
+        agreement_headers = ["Variant", "Words", "Right", "Fixes", "Breaks"]
+        agreement_rows = []
+        for label, entry in (
+            ("HeliBoard's space", agreement.heliboard),
+            ("veto", agreement.veto),
+            ("veto + typed close", agreement.veto_typed_close),
+        ):
+            agreement_rows.append(
+                [
+                    label,
+                    str(entry.words),
+                    _fraction(entry.right, entry.words),
+                    str(entry.fixes),
+                    str(entry.breaks),
+                ]
+            )
+        agreement_widths = [
+            max(len(row[column]) for row in [agreement_headers, *agreement_rows])
+            for column in range(len(agreement_headers))
+        ]
+
+        def format_agreement_row(row: Sequence[str]) -> str:
+            cells = []
+            for index, cell in enumerate(row):
+                if index == 0:
+                    cells.append(cell.ljust(agreement_widths[index]))
+                else:
+                    cells.append(cell.rjust(agreement_widths[index]))
+            return "  ".join(cells)
+
+        lines.append("Agreement with HeliBoard's space (HeliBoard-scored words):")
+        lines.append(format_agreement_row(agreement_headers))
+        lines.append(
+            format_agreement_row(["-" * width for width in agreement_widths])
+        )
+        for row in agreement_rows:
+            lines.append(format_agreement_row(row))
+        lines.append("")
+        lines.append("HeliBoard autocorrections vetoed:")
+        for label, entry in (
+            ("veto", agreement.veto),
+            ("veto + typed close", agreement.veto_typed_close),
+        ):
+            lines.append(
+                f"  {label}: {entry.vetoed} "
+                f"({entry.vetoed_right} right, {entry.vetoed_wrong} wrong)"
+            )
+        lines.append("")
     if result.dictionary_path is not None:
         gated_headers = [
             "Group",
@@ -1720,6 +1922,19 @@ def format_report(result: BenchResult) -> str:
         "ignoring case. Commits with an empty or emoji right word are left "
         "out rather than counted as misses."
     )
+    if tally.agreement is not None:
+        lines.append(
+            "- The agreement table counts only HeliBoard-scored words. Veto "
+            "keeps a HeliBoard autocorrection only when the model's top word "
+            "equals it (ignoring case), and otherwise keeps the typed word; "
+            "veto + typed close also keeps the typed word when its "
+            "probability is at least 1/2.5 of the top word's (using its beam "
+            "score when it is in the top 3, otherwise the word-scoring path, "
+            "with the exact-tap bonus when it is the tapped word). Commits "
+            "without an autocorrection are unchanged. Vetoed autocorrections "
+            "right/wrong say whether the HeliBoard correction matched the "
+            "right word."
+        )
     return "\n".join(lines)
 
 
@@ -1758,6 +1973,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--agreement",
+        action="store_true",
+        help=(
+            "compare HeliBoard's space with vetoed versions that defer to the "
+            "model on HeliBoard-scored words"
+        ),
+    )
+    parser.add_argument(
         "--threads",
         type=int,
         default=None,
@@ -1791,6 +2014,7 @@ def main(argv: list[str] | None = None) -> int:
         exact_tap_bonus=args.exact_tap_bonus,
         tap_temperature=args.tap_temperature,
         dictionary_path=args.dictionary,
+        agreement=args.agreement,
     )
     print(format_report(result))
     return 0

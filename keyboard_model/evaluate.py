@@ -298,9 +298,9 @@ class WordSearch:
         words = sorted(done, key=score, reverse=True)[:top]
         return [(word, float(score(word))) for word in words]
 
-    def _exact_word_ids(self, exact: str) -> list[int] | None:
-        """The exact-tap word's token ids when the search could generate it."""
-        ids = [int(value) for value in self.tokenizer.encode(exact)]
+    def _word_ids(self, word: str) -> list[int] | None:
+        """The word's token ids when the search could generate it as a word."""
+        ids = [int(value) for value in self.tokenizer.encode(word)]
         if not ids or len(ids) > self.max_word_tokens:
             return None
         if not bool(self.start_mask[ids[0]]):
@@ -308,6 +308,28 @@ class WordSearch:
         if not all(bool(self.continue_mask[token]) for token in ids[1:]):
             return None
         return ids
+
+    def _exact_word_ids(self, exact: str) -> list[int] | None:
+        """The exact-tap word's token ids when the search could generate it."""
+        return self._word_ids(exact)
+
+    def score_word(self, prompt: Prompt, word: str) -> float | None:
+        """The model's log-probability of ``word`` as a whole word.
+
+        Returns None when the search cannot spell it (over the piece cap, or a
+        piece the start/continue masks reject).  The exact-tap bonus applies
+        when ``word`` is the word spelled by the taps, matching the search's
+        ranking.
+        """
+        ids = self._word_ids(word)
+        if ids is None:
+            return None
+        score = float(self._word_logprob(prompt, ids))
+        if self.exact_tap_bonus:
+            exact = self._exact_tap_word(prompt)
+            if exact is not None and word.lower() == exact:
+                score += self.exact_tap_bonus
+        return score
 
     @torch.no_grad()
     def _word_logprob(self, prompt: Prompt, word: Sequence[int]) -> float:

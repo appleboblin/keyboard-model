@@ -704,6 +704,18 @@ def test_exact_tap_bonus_scores_a_tapped_word_outside_the_beam(loaded):
     assert "the" not in words
 
 
+def test_word_score_uses_search_masks_and_exact_tap_bonus(loaded, monkeypatch):
+    tokenizer = loaded.tokenizer
+    search = WordSearch(
+        loaded.model, tokenizer, torch.device("cpu"), exact_tap_bonus=2.0
+    )
+    prompt = _tap_prompt(tokenizer, "cat")
+    monkeypatch.setattr(search, "_word_logprob", lambda prompt, word: -3.0)
+    assert search.score_word(prompt, "cat") == pytest.approx(-1.0)
+    assert search.score_word(prompt, "dog") == pytest.approx(-3.0)
+    assert search.score_word(prompt, "x" * 40) is None
+
+
 def test_exact_tap_bonus_must_be_nonnegative_and_finite(loaded):
     for value in (-0.1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="exact_tap_bonus"):
