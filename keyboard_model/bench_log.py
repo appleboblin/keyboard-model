@@ -34,15 +34,21 @@ HeliBoard-scored commits: HeliBoard's strip is the three visible logged
 The model strip keeps ``offered[1]`` first, then adds all new model words in
 model order, then the remaining ``offered[2:]``, ignoring case duplicates and
 cut to 3.  For next words, English commits whose right word (after undos) is a
-word are scored from their 20 logged context characters with no taps; when the
-log has the ``predicted`` column (HeliBoard PR #116), only English commits with
-a non-empty ``predicted`` list are counted so HeliBoard and the model are scored
-on the same words, and the report compares HeliBoard's ``predicted[:3]`` with
-the model's top 3 plus how often the model adds or loses the right word.  Logs
-without that column keep the model-only next-word output and add a line saying
-the column is missing.  The report also counts how often the right word is in
-the model's top 3 and how many commits were left out because their right word
-is not a word.
+word are scored from their 20 logged context characters with no taps; the
+report always counts how often the right word is in the model's top 3 and how
+many commits were left out because their right word is not a word.  When the
+log has the ``predicted`` column (HeliBoard PR #116), the report also prints
+how many English commits have a non-empty ``predicted`` list, and when any do
+it compares HeliBoard's ``predicted[:3]`` with the model's top 3 on those
+commits plus how often the model adds or loses the right word.  ``predicted``
+is HeliBoard's own list only in builds with HeliBoard PR #118; commits logged
+by a build with only #116 and the model on are not a clean baseline because
+Suggest merges model words into ``predicted`` first.  When the first prediction
+is too wide, SuggestionStripLayoutHelper shows only that word, so
+``predicted[:3]`` can count words that were not shown; the log can't tell.
+Logs without that column add a line saying the column is missing, and migrated
+logs whose rows all have an empty ``predicted`` keep the model-only line
+without a comparison.
 ``--exact-tap-bonus`` adds a
 search-time log-probability bonus to the word spelled by the taps' nearest
 letters; ``--tap-temperature`` overrides the tap blend temperature for the run.
@@ -1112,6 +1118,8 @@ class NextWordTally:
     top3: int = 0
     left_out: int = 0
     predicted_commits: int = 0
+    comparison_commits: int = 0
+    comparison_top3: int = 0
     heliboard_top3: int = 0
     model_adds: int = 0
     model_loses: int = 0
@@ -1122,16 +1130,16 @@ class NextWordTally:
         guesses: Sequence[str],
         predicted: Sequence[str] | None = None,
     ) -> None:
-        if predicted is not None and not predicted:
-            return
         self.commits += 1
         target = right.lower()
         model_right = bool(target) and any(
             word.lower() == target for word in guesses[:3]
         )
         self.top3 += int(model_right)
-        if predicted is None:
+        if not predicted:
             return
+        self.comparison_commits += 1
+        self.comparison_top3 += int(model_right)
         heliboard_right = bool(target) and any(
             word.lower() == target
             for word in heliboard_prediction_strip(predicted)
@@ -1490,9 +1498,7 @@ def run_bench(
     ):
         if not is_english(commit.language):
             continue
-        if data.has_predicted_column:
-            if not commit.predicted:
-                continue
+        if data.has_predicted_column and commit.predicted:
             next_word_predicted += 1
         right = rights[commit.id]
         if not _is_word(right):
@@ -1591,12 +1597,11 @@ def run_bench(
                 else:
                     next_guesses = []
                 elapsed += time.perf_counter() - started
-                if data.has_predicted_column:
-                    tally.next_words.add(
-                        right_word, next_guesses, commit.predicted
-                    )
-                else:
-                    tally.next_words.add(right_word, next_guesses)
+                tally.next_words.add(
+                    right_word,
+                    next_guesses,
+                    commit.predicted if data.has_predicted_column else None,
+                )
         finally:
             if scorer is not None:
                 scorer.close()
@@ -1944,65 +1949,65 @@ def format_report(result: BenchResult) -> str:
     for row in strip_rows:
         lines.append(format_strip_row(row))
     lines.append("")
-    if result.has_predicted_column:
-        lines.append(
-            "Next words (English commits with a non-empty predicted strip and "
-            "a word as the right word, 20-character context, no taps):"
+    lines.append(
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    )
+    lines.append(
+        "Right word in model top 3: "
+        + _fraction(
+            tally.next_words.top3,
+            tally.next_words.commits,
         )
+    )
+    lines.append(
+        "Left out (right word is not a word): "
+        f"{tally.next_words.left_out}"
+    )
+    if not result.has_predicted_column:
+        lines.append("HeliBoard predicted column is missing from this log.")
+    else:
         lines.append(
             "English commits with non-empty predicted: "
             f"{tally.next_words.predicted_commits}"
         )
-        lines.append(f"Commits: {tally.next_words.commits}")
-        lines.append(
-            "HeliBoard top-3 right: "
-            + _fraction(
-                tally.next_words.heliboard_top3,
-                tally.next_words.commits,
+        if tally.next_words.predicted_commits:
+            lines.append(
+                "Next-word comparison (English commits with a non-empty "
+                "predicted strip and a word as the right word, "
+                "20-character context, no taps):"
             )
-        )
-        lines.append(
-            "Model top-3 right: "
-            + _fraction(
-                tally.next_words.top3,
-                tally.next_words.commits,
+            lines.append(
+                f"Commits: {tally.next_words.comparison_commits}"
             )
-        )
-        lines.append(
-            "Model adds: "
-            + _fraction(
-                tally.next_words.model_adds,
-                tally.next_words.commits,
+            lines.append(
+                "HeliBoard top-3 right: "
+                + _fraction(
+                    tally.next_words.heliboard_top3,
+                    tally.next_words.comparison_commits,
+                )
             )
-        )
-        lines.append(
-            "Model loses: "
-            + _fraction(
-                tally.next_words.model_loses,
-                tally.next_words.commits,
+            lines.append(
+                "Model top-3 right: "
+                + _fraction(
+                    tally.next_words.comparison_top3,
+                    tally.next_words.comparison_commits,
+                )
             )
-        )
-        lines.append(
-            "Left out (right word is not a word): "
-            f"{tally.next_words.left_out}"
-        )
-    else:
-        lines.append(
-            "Next words (English commits with a word as the right word, "
-            "20-character context, no taps):"
-        )
-        lines.append(
-            "Right word in model top 3: "
-            + _fraction(
-                tally.next_words.top3,
-                tally.next_words.commits,
+            lines.append(
+                "Model adds: "
+                + _fraction(
+                    tally.next_words.model_adds,
+                    tally.next_words.comparison_commits,
+                )
             )
-        )
-        lines.append(
-            "Left out (right word is not a word): "
-            f"{tally.next_words.left_out}"
-        )
-        lines.append("HeliBoard predicted column is missing from this log.")
+            lines.append(
+                "Model loses: "
+                + _fraction(
+                    tally.next_words.model_loses,
+                    tally.next_words.comparison_commits,
+                )
+            )
     lines.append("")
     if result.searches:
         ms_per_word = 1000.0 * result.elapsed_seconds / result.searches
@@ -2052,18 +2057,28 @@ def format_report(result: BenchResult) -> str:
     )
     if result.has_predicted_column:
         lines.append(
-            "- Next-word counts use English commits with a non-empty "
-            "predicted strip whose right word (after undos) contains a "
-            "letter, with no taps and the 20 logged context characters. "
-            "HeliBoard's top 3 is the first 3 words of the logged predicted "
-            "list: with nothing typed, SuggestedWords.wordCountToShow keeps "
-            "the whole prediction list (there is no typed-word slot to "
-            "subtract) and SuggestionStripView lays out three strip entries, "
-            "so predicted[:3] are the visible words. Model adds means the "
-            "right word is in the model's top 3 but not HeliBoard's; model "
-            "loses is the reverse. Commits with an empty predicted strip, or "
-            "with an empty or emoji right word, are left out rather than "
-            "counted as misses; matching ignores case."
+            "- Next-word counts use English commits whose right word (after "
+            "undos) contains a letter, with no taps and the 20 logged context "
+            "characters, matching the right word against the model's top 3 "
+            "ignoring case. The model-only line counts every such commit, "
+            "and commits with an empty or emoji right word are left out "
+            "rather than counted as misses. The comparison counts only "
+            "English commits with a non-empty predicted strip (their count is "
+            "printed above), so commits with an empty predicted strip are "
+            "left out of the comparison. HeliBoard's top 3 is the first 3 "
+            "words of the logged predicted list: with nothing typed, "
+            "SuggestedWords.wordCountToShow keeps the whole prediction list "
+            "(there is no typed-word slot to subtract) and SuggestionStripView "
+            "lays out three strip entries, so predicted[:3] are the first "
+            "three words. When the first prediction is too wide, "
+            "SuggestionStripLayoutHelper shows only that word, so "
+            "predicted[:3] can include words that were not shown; the log "
+            "can't tell. Model adds means the right word is in the model's "
+            "top 3 but not HeliBoard's; model loses is the reverse. The "
+            "predicted column is HeliBoard's own list only in builds with "
+            "HeliBoard #118; commits logged by a build with only #116 and the "
+            "model on are not a clean HeliBoard-vs-model baseline because "
+            "Suggest merges model words into predicted first."
         )
     else:
         lines.append(

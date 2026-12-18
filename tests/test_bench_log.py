@@ -1797,6 +1797,7 @@ def test_next_words_with_predicted_column_compare_heliboard_and_model(
         "a ": ["other", "wrong", "nope"],
         "b ": ["store", "other"],
         "c ": ["fox", "frog", "far"],
+        "d ": ["world", "other"],
     }
     calls = []
 
@@ -1828,30 +1829,103 @@ def test_next_words_with_predicted_column_compare_heliboard_and_model(
     ]
     result = bench_log.run_bench(path, model)
     next_words = result.tally.next_words
-    assert calls == [("a ", ()), ("b ", ()), ("c ", ())]
-    assert result.searches == 3
+    assert calls == [("a ", ()), ("b ", ()), ("c ", ()), ("d ", ())]
+    assert result.searches == 4
     assert next_words.predicted_commits == 4
-    assert (next_words.commits, next_words.left_out) == (3, 1)
-    assert (next_words.heliboard_top3, next_words.top3) == (2, 2)
+    assert (next_words.commits, next_words.top3, next_words.left_out) == (4, 3, 1)
+    assert (
+        next_words.comparison_commits,
+        next_words.comparison_top3,
+        next_words.heliboard_top3,
+    ) == (3, 2, 2)
     assert (next_words.model_adds, next_words.model_loses) == (1, 1)
     assert bench_log.heliboard_prediction_strip(
         ["one", "two", "three", "four"]
     ) == ("one", "two", "three")
 
     report = bench_log.format_report(result)
+    assert (
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    ) in report
+    assert "Right word in model top 3: 3/4 (75.0%)" in report
+    assert "Left out (right word is not a word): 1" in report
     assert "English commits with non-empty predicted: 4" in report
     assert "Commits: 3" in report
     assert "HeliBoard top-3 right: 2/3 (66.7%)" in report
     assert "Model top-3 right: 2/3 (66.7%)" in report
     assert "Model adds: 1/3 (33.3%)" in report
     assert "Model loses: 1/3 (33.3%)" in report
-    assert "Left out (right word is not a word): 1" in report
     assert "predicted column is missing" not in report
     assert "SuggestedWords.wordCountToShow" in report
     assert "SuggestionStripView" in report
+    assert "SuggestionStripLayoutHelper" in report
     assert "predicted[:3]" in report
+    assert "HeliBoard #118" in report
+    assert "#116" in report
+    assert "not a clean HeliBoard-vs-model baseline" in report
     for private in ("TEH", "store", "fox", "smile", "你好"):
         assert private not in report
+
+
+def test_migrated_predicted_column_keeps_model_only_output_without_comparison(
+    tmp_path, monkeypatch
+):
+    # HeliBoard #116's migration adds predicted with '' on every old row.
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "", "next", "a ", ["next"], 0, []),
+            (2_000, "en-US", "", "world", "b ", ["world"], 0, []),
+            (3_000, "zh-Hant", "", "你好", "c ", ["你好"], 0, []),
+        ],
+        letters=[],
+        with_predicted=True,
+    )
+    next_guesses = {
+        "a ": ["other", "next"],
+        "b ": ["wrong", "other"],
+    }
+    calls = []
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            calls.append((context_before, tuple(taps)))
+            return next_guesses[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    data = bench_log.load_log(path)
+    assert data.has_predicted_column is True
+    assert all(commit.predicted == () for commit in data.commits)
+    result = bench_log.run_bench(path, model)
+    next_words = result.tally.next_words
+    assert calls == [("a ", ()), ("b ", ())]
+    assert (next_words.commits, next_words.top3, next_words.left_out) == (2, 1, 0)
+    assert next_words.predicted_commits == 0
+    assert next_words.comparison_commits == 0
+    report = bench_log.format_report(result)
+    assert (
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    ) in report
+    assert "Right word in model top 3: 1/2 (50.0%)" in report
+    assert "Left out (right word is not a word): 0" in report
+    assert "English commits with non-empty predicted: 0" in report
+    assert "predicted column is missing" not in report
+    assert "HeliBoard top-3 right" not in report
+    assert "Next-word comparison" not in report
+    assert "Model adds: " not in report
+    assert "Model loses: " not in report
 
 
 def test_next_words_without_predicted_column_keep_old_output_and_say_missing(
