@@ -1007,19 +1007,21 @@ def test_known_words_keep_typed_unknown_use_model_and_report(tmp_path, monkeypat
     assert "Gated model" not in bench_log.format_report(without)
 
 
-def test_undo_restored_word_becomes_known_from_the_undo_onward(tmp_path, monkeypatch):
+def test_undo_restored_word_becomes_known_after_three_undos(tmp_path, monkeypatch):
     path = make_log(
         tmp_path / "typing_log.db",
         commits=[
-            # Typed word restored by a later undo: unknown when this commit is scored.
+            # Typed word restored by later undos: unknown when this commit is scored.
             (1_000, "en-US", "teh", "the", "a ", ["teh", "the"], 1),
-            # Same word after the undo: known, so the gated model keeps it.
+            # Same word after the 3rd undo: known, so the gated model keeps it.
             (2_000, "en-US", "teh", "the", "b ", ["teh", "the"], 1),
         ],
         letters=[*word_letters(500, "teh"), *word_letters(1_500, "teh")],
         autocorrections=[(1_050, "teh", "the"), (2_050, "teh", "the")],
         undos=[
             (1_500, "the", "TEH"),
+            (1_600, "THE", "teh"),
+            (1_700, "the", "Teh"),
             (2_500, "the", "teh"),
         ],
     )
@@ -1049,6 +1051,89 @@ def test_undo_restored_word_becomes_known_from_the_undo_onward(tmp_path, monkeyp
     unknown = result.tally.known_groups[bench_log.GROUP_UNKNOWN]
     assert (known.words, known.model_top1, known.model_top3) == (1, 1, 1)
     assert (unknown.words, unknown.model_top1, unknown.model_top3) == (1, 0, 0)
+
+
+def test_three_undos_are_needed_and_known_from_the_third_undo_onward():
+    commits = [
+        bench_log.LogCommit(1, 1_000, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(2, 2_000, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(3, 2_500, "en-US", "teh", "the", "", (), 1),
+    ]
+    undos = [
+        bench_log.LogUndo(1, 1_100, "the", "teh"),
+        bench_log.LogUndo(2, 1_200, "the", "teh"),
+        bench_log.LogUndo(3, 2_500, "the", "teh"),
+    ]
+    assert bench_log.known_typed_words(commits, frozenset(), undos) == {
+        1: False,
+        2: False,
+        3: True,
+    }
+
+
+def test_undo_correction_count_ignores_case():
+    commits = [
+        bench_log.LogCommit(1, 1_500, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(2, 2_500, "en-US", "teh", "the", "", (), 1),
+    ]
+    undos = [
+        bench_log.LogUndo(1, 1_000, "The", "TEH"),
+        bench_log.LogUndo(2, 1_200, "the", "teh"),
+        bench_log.LogUndo(3, 2_000, "THE", "Teh"),
+    ]
+    assert bench_log.known_typed_words(commits, frozenset(), undos) == {
+        1: False,
+        2: True,
+    }
+    assert bench_log.undo_restored_corrections(commits, undos) == {
+        1: frozenset(),
+        2: frozenset({"the"}),
+    }
+
+
+def test_undo_known_word_blocks_only_the_undone_correction(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Top word is a different correction "tea": gate lets the model fix it.
+            (2_000, "en-US", "teh", "tea", "a ", ["teh", "tea"], 1),
+            # Top word is the undone correction "the" (ignoring case): gate keeps
+            # the typed word "teh" instead.
+            (3_000, "en-US", "teh", "the", "b ", ["teh", "the"], 1),
+        ],
+        letters=[*word_letters(1_700, "teh"), *word_letters(2_500, "teh")],
+        undos=[
+            (1_000, "the", "teh"),
+            (1_100, "THE", "TEH"),
+            (1_200, "the", "teh"),
+        ],
+    )
+    raw_by_context = {
+        "a ": ["tea", "the"],
+        "b ": ["THE", "tea"],
+    }
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_by_context[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    dictionary = make_dictionary(tmp_path / "tiny.dict", ["zzz"])
+
+    result = bench_log.run_bench(path, model, dictionary_path=dictionary)
+    known = result.tally.known_groups[bench_log.GROUP_KNOWN]
+    unknown = result.tally.known_groups[bench_log.GROUP_UNKNOWN]
+    assert (known.words, known.model_top1, known.model_top3) == (1, 0, 1)
+    assert (unknown.words, unknown.model_top1, unknown.model_top3) == (1, 1, 1)
 
 
 def test_autocorrected_commit_does_not_make_its_correction_known(
