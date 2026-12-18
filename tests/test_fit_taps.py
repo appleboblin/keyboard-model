@@ -14,8 +14,6 @@ import pytest
 
 from keyboard_model import fit_taps
 from keyboard_model.taps import (
-    Key,
-    Layout,
     Level,
     Tap,
     choose_level,
@@ -27,6 +25,8 @@ from keyboard_model.taps import (
 ROOT = Path(__file__).resolve().parents[1]
 LAYOUT = load_layout(ROOT / "configs" / "layouts" / "qwerty.toml")
 CONFIG = load_tap_config(ROOT / "configs" / "taps.toml")
+# HeliBoard default portrait geometry: key height / key width.
+HELIBOARD_RATIO = 0.2060375 * 0.618 / 0.08911
 
 SCHEMA = """
 CREATE TABLE commits (
@@ -94,6 +94,7 @@ def make_simulated_log(
     words: list[str] | None = None,
     fixed_level: Level | None = None,
     context_marker: str = "",
+    key_height_ratio: float = HELIBOARD_RATIO,
 ) -> Path:
     """Write ``count`` words of simulator taps as a HeliBoard-style log."""
     rng = random.Random(seed)
@@ -113,7 +114,9 @@ def make_simulated_log(
             for offset, tap in enumerate(word.taps):
                 key = LAYOUT.by_label[tap.aim]
                 x_offset = (tap.x - key.x) / key.width
-                y_offset = (tap.y - key.y) / key.height
+                # The log's y offset is in key heights; the simulator's
+                # scatter_y is in key widths like scatter_x.
+                y_offset = (tap.y - key.y) / key.height / key_height_ratio
                 db.execute(
                     "INSERT INTO letters (time_ms, letter, x_offset, y_offset) "
                     "VALUES (?, ?, ?, ?)",
@@ -162,7 +165,8 @@ def fitted_simulator(tmp_path_factory):
 
 def test_fit_recovers_simulator_scatter_weights_and_rates(fitted_simulator):
     result, _ = fitted_simulator
-    assert result.words == 5000
+    assert result.words + result.completions_left_out == 5000
+    assert result.words > 4900
     assert result.taps > 0
     assert result.matched > 0
     by_name = {level.name: level for level in result.levels}
@@ -182,12 +186,55 @@ def test_fit_recovers_simulator_scatter_weights_and_rates(fitted_simulator):
         assert fitted.double == pytest.approx(truth.double, abs=0.01)
         assert fitted.swap == pytest.approx(truth.swap, abs=0.01)
     assert result.scatter_x > 0 and result.scatter_y > 0
-    assert result.height_width_ratio == pytest.approx(1.0)
+    assert result.height_width_ratio == pytest.approx(HELIBOARD_RATIO)
+
+
+def test_default_key_height_ratio_comes_from_heliboard_portrait_geometry(
+    fitted_simulator,
+):
+    result, report = fitted_simulator
+    assert fit_taps.HELIBOARD_DEFAULT_KEY_HEIGHT_RATIO == pytest.approx(
+        HELIBOARD_RATIO
+    )
+    assert result.height_width_ratio == pytest.approx(HELIBOARD_RATIO)
+    assert f"key height-to-width ratio = {HELIBOARD_RATIO:.6f}" in report
+
+
+def test_key_height_ratio_option_overrides_y_conversion_and_is_printed(
+    tmp_path,
+):
+    clean = CONFIG.level("clean")
+    ratio = 1.25
+    path = make_simulated_log(
+        tmp_path / "ratio.db",
+        300,
+        fixed_level=clean,
+        key_height_ratio=ratio,
+    )
+    result = fit_taps.run_fit(path, key_height_ratio=ratio)
+    assert result.height_width_ratio == pytest.approx(ratio)
+    assert result.scatter_y == pytest.approx(clean.scatter_y, rel=0.2)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "keyboard_model.fit_taps",
+            str(path),
+            "--key-height-ratio",
+            str(ratio),
+        ],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "key height-to-width ratio = 1.250000" in completed.stdout
 
 
 def test_fitted_block_is_valid_taps_toml_and_states_ratio(fitted_simulator):
     _, report = fitted_simulator
-    assert "key height-to-width ratio = 1.000000" in report
+    assert f"key height-to-width ratio = {HELIBOARD_RATIO:.6f}" in report
     block_start = report.index("[levels.clean]")
     block = report[block_start:]
     parsed = tomllib.loads(block)
@@ -212,38 +259,70 @@ def test_fitted_block_is_valid_taps_toml_and_states_ratio(fitted_simulator):
 
 def test_geometry_conversion_for_tap_registered_on_neighbouring_key():
     registered = LAYOUT.by_label["f"]
-    intended = LAYOUT.by_label["g"]
     tap = Tap(x=registered.x + 0.3, y=registered.y - 0.2, aim="f")
 
     x, y = fit_taps.offset_from_intended_key(tap, "g", LAYOUT)
-    assert x == pytest.approx(registered.x + 0.3 - intended.x)
-    assert y == pytest.approx(registered.y - 0.2 - intended.y)
-    assert (x, y) == pytest.approx((-0.7, -0.2))
+    horizontal_pitch = 0.10 / 0.08911
+    assert x == pytest.approx(0.3 - horizontal_pitch)
+    assert y == pytest.approx(-0.2 * HELIBOARD_RATIO)
 
-    # The y offset is in key heights; a taller layout scales it to key widths.
-    tall = Layout(
-        name="tall",
-        keys=tuple(
-            Key(
-                label=key.label,
-                x=key.x,
-                y=key.y,
-                width=key.width,
-                height=key.height * 1.25,
-            )
-            for key in LAYOUT.keys
-        ),
-    )
-    ratio = fit_taps.layout_height_width_ratio(tall)
-    assert ratio == pytest.approx(1.25)
-    x, y = fit_taps.offset_from_intended_key(tap, "g", tall, ratio)
-    assert x == pytest.approx(-0.7)
+    # A custom height/width ratio scales the y offset in key heights.
+    geometry = fit_taps.TapGeometry(key_height_ratio=1.25)
+    x, y = fit_taps.offset_from_intended_key(tap, "g", LAYOUT, geometry)
+    assert x == pytest.approx(0.3 - horizontal_pitch)
     assert y == pytest.approx(-0.2 * 1.25)
 
     # The neighbour is counted as a neighbour error, not a scatter match.
-    stats = fit_taps.measure_word("g", (tap,), LAYOUT, 1.0)
+    stats = fit_taps.measure_word("g", (tap,), LAYOUT)
     assert stats.neighbour == 1
     assert stats.matched == 0
+
+
+def test_neighbour_offsets_use_real_key_pitch_including_gaps():
+    # Same-row neighbour: one column pitch, including the horizontal gap.
+    f = LAYOUT.by_label["f"]
+    tap = Tap(x=f.x + 0.3, y=f.y - 0.2, aim="f")
+    x, y = fit_taps.offset_from_intended_key(tap, "g", LAYOUT)
+    assert x == pytest.approx(-0.822208506340478)
+    assert y == pytest.approx(-0.285784255414656)
+
+    # Row neighbour: one row pitch, including the vertical gap, and the
+    # half-column row shift is also in real key widths.
+    t = LAYOUT.by_label["t"]
+    f_centre = Tap(x=f.x, y=f.y, aim="f")
+    x, y = fit_taps.offset_from_intended_key(f_centre, "t", LAYOUT)
+    assert x == pytest.approx((f.x - t.x) * 1.122208506340478)
+    assert y == pytest.approx(1.673527494108405)
+
+
+def test_double_repeating_adjacent_letter_is_not_a_neighbour_error():
+    taps = tuple(
+        Tap(
+            x=LAYOUT.by_label[letter].x,
+            y=LAYOUT.by_label[letter].y,
+            aim=letter,
+        )
+        for letter in "messaage"
+    )
+    stats = fit_taps.measure_word("message", taps, LAYOUT)
+    assert stats.double == 1
+    assert stats.neighbour == 0
+    assert stats.drop == 0
+    assert stats.matched == 7
+
+
+def test_insert_not_repeating_checks_the_letter_it_sits_beside():
+    taps = tuple(
+        Tap(
+            x=LAYOUT.by_label[letter].x,
+            y=LAYOUT.by_label[letter].y,
+            aim=letter,
+        )
+        for letter in "tjhe"
+    )
+    stats = fit_taps.measure_word("the", taps, LAYOUT)
+    assert stats.double == 1
+    assert stats.neighbour == 1
 
 
 def test_fewer_than_300_words_refuses_with_count(tmp_path):
@@ -297,7 +376,7 @@ def test_output_never_prints_words_letters_or_context(tmp_path):
         tmp_path / "private_like.db",
         300,
         words=secrets,
-        fixed_level=CONFIG.level("normal"),
+        fixed_level=CONFIG.level("clean"),
         context_marker=context,
     )
     before = set(tmp_path.iterdir())
@@ -341,3 +420,126 @@ def test_intended_word_uses_corrected_or_picked_word(tmp_path):
     assert result.words == 300
     assert result.drop == 0
     assert result.swap == 0
+
+
+def test_undone_autocorrection_uses_restored_right_word(tmp_path):
+    clean = CONFIG.level("clean")
+    path = make_simulated_log(tmp_path / "undo.db", 300, fixed_level=clean)
+    db = sqlite3.connect(path)
+    try:
+        base = 301000
+        for offset, letter in enumerate("teh"):
+            db.execute(
+                "INSERT INTO letters (time_ms, letter, x_offset, y_offset) "
+                "VALUES (?, ?, ?, ?)",
+                (base + 1 + offset, letter, 0.0, 0.0),
+            )
+        db.execute(
+            "INSERT INTO commits (time_ms, language, typed_text, "
+            "committed_text, context_before, offered, used_index) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                base + 500,
+                "en-US",
+                "teh",
+                "the",
+                "",
+                json.dumps(["teh", "the"]),
+                -1,
+            ),
+        )
+        db.execute(
+            "INSERT INTO autocorrections (time_ms, typed_text, corrected_text) "
+            "VALUES (?, ?, ?)",
+            (base + 510, "teh", "the"),
+        )
+        db.execute(
+            "INSERT INTO undos (time_ms, corrected_text, restored_text) "
+            "VALUES (?, ?, ?)",
+            (base + 520, "the", "teh"),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    result = fit_taps.run_fit(path)
+    assert result.words == 301
+    assert result.swap == 0
+
+
+def test_strip_completion_is_left_out_and_counted(tmp_path):
+    clean = CONFIG.level("clean")
+    path = make_simulated_log(
+        tmp_path / "completion.db", 300, fixed_level=clean
+    )
+    db = sqlite3.connect(path)
+    try:
+        base = 301000
+        for offset, letter in enumerate("hel"):
+            db.execute(
+                "INSERT INTO letters (time_ms, letter, x_offset, y_offset) "
+                "VALUES (?, ?, ?, ?)",
+                (base + 1 + offset, letter, 0.0, 0.0),
+            )
+        db.execute(
+            "INSERT INTO commits (time_ms, language, typed_text, "
+            "committed_text, context_before, offered, used_index) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                base + 500,
+                "en-US",
+                "hel",
+                "hello",
+                "",
+                json.dumps(["hel", "hello"]),
+                1,
+            ),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    result = fit_taps.run_fit(path)
+    assert result.words == 300
+    assert result.drop == 0
+    assert result.completions_left_out == 1
+    assert "Completions left out: 1" in fit_taps.format_report(result)
+
+
+def test_log_is_read_only_and_keeps_sqlite_temp_store_in_memory(
+    tmp_path, monkeypatch
+):
+    clean = CONFIG.level("clean")
+    path = make_simulated_log(
+        tmp_path / "readonly.db", 300, fixed_level=clean
+    )
+    statements: list[str] = []
+    connections: list[tuple[tuple, dict]] = []
+    real_connect = sqlite3.connect
+
+    def spy_connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        connections.append((args, kwargs))
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", spy_connect)
+    fit_taps.run_fit(path)
+
+    assert any(
+        "mode=ro" in str(args[0]) and kwargs.get("uri") is True
+        for args, kwargs in connections
+    )
+    upper = [statement.strip().upper() for statement in statements]
+    pragma_index = next(
+        index
+        for index, statement in enumerate(upper)
+        if statement.startswith("PRAGMA TEMP_STORE")
+        and "MEMORY" in statement
+    )
+    first_select = next(
+        index
+        for index, statement in enumerate(upper)
+        if statement.startswith("SELECT")
+    )
+    assert pragma_index < first_select

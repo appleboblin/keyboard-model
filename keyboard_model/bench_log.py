@@ -218,6 +218,9 @@ def load_log(path: str | Path) -> LogData:
         raise FileNotFoundError(f"no typing log database at {path}")
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     try:
+        # Keep sorts and other work in memory, so reading the log never spills
+        # typed text to a temporary file.  The connection itself is read-only.
+        connection.execute("PRAGMA temp_store=MEMORY")
         connection.text_factory = bytes
         commits = []
         for row in connection.execute(

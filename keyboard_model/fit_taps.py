@@ -12,12 +12,26 @@ context, and it writes no files.  The real log belongs in
 Log loading and tap matching reuse :mod:`keyboard_model.bench_log`: English
 commits whose last letter rows spell the typed word's letters, with each tap
 mapped onto ``configs/layouts/qwerty.toml``.  The intended word is the
-committed word when it has the same letter count as the taps and no
-autocorrection or strip pick changed it, otherwise the corrected or picked
-word.  Taps are aligned to the intended letters with an edit alignment that
-allows insertion, deletion, substitution and adjacent swap.  Scatter uses
-taps aligned to the same letter as the intended one; error rates use the
-opportunities defined in ``configs/taps.toml``.
+right word from ``bench_log`` (the committed word, or the restored word after
+an undo).  Taps are aligned to the intended letters with an edit alignment
+that allows insertion, deletion, substitution and adjacent swap.  Scatter
+uses taps aligned to the same letter as the intended one; error rates use the
+opportunities defined in ``configs/taps.toml``.  Strip picks that complete a
+typed prefix are left out because their untyped suffix is not a drop.
+
+By default the y conversion and neighbouring-key offsets use HeliBoard's
+default portrait geometry.  From ``ResourceUtils.getDefaultKeyboardHeight``
+the default portrait keyboard height is clamped to ``-config_min_keyboard_height``
+(61.8% of screen width) on phones wider than 205.6/0.618 = 332.7dp, so
+height/width is 0.618.  With default settings (zero side padding, 25% row
+height, 2.335% top padding, 4.669% bottom padding, 3.527% vertical gap and
+1.089% horizontal gap), a 10-column letter key is
+``0.10 - 0.01089 = 0.08911`` screen widths wide and
+``0.25 * (1 - 0.02335 - 0.04669 + 0.03527) - 0.03527 = 0.2060375``
+keyboard heights tall.  Its height-to-width ratio is therefore
+``0.2060375 * 0.618 / 0.08911 = 1.428921``.  Key pitches include the gaps:
+``0.10 / 0.08911 = 1.122209`` key widths horizontally and
+``0.2413075 * 0.618 / 0.08911 = 1.673527`` key widths vertically.
 
 The suggested levels come from a three-component EM mixture over per-word
 scatter (Gaussian x/y residuals) and neighbour/drop/double/swap counts
@@ -42,6 +56,45 @@ from .taps import DEFAULT_LAYOUT, Layout, Tap, load_layout
 MIN_WORDS = 300
 LEVEL_NAMES = ("clean", "normal", "sloppy")
 RATE_KINDS = ("neighbour", "drop", "double", "swap")
+
+# HeliBoard's default portrait geometry, from app/src/main/res/values/config.xml,
+# values/config-common.xml, values/themes-common.xml and KeyboardParams.java.
+# Height is clamped to -config_min_keyboard_height (61.8% of width) on portrait
+# phones wider than 205.6dp / 0.618 = 332.7dp.  Default side padding scale is 0.
+_TOP_PADDING = 0.02335  # 2.335% of keyboard height
+_BOTTOM_PADDING = 0.04669  # 4.669% of keyboard height
+_VERTICAL_GAP = 0.03527  # 3.527% of keyboard height
+_HORIZONTAL_GAP = 0.01089  # 1.089% of keyboard width
+_ROW_HEIGHT = 0.25  # 25% of base height
+_KEY_WIDTH = 0.10  # 10% of base width, with 10 columns
+_MIN_HEIGHT_PER_WIDTH = 0.618
+_BASE_HEIGHT = 1.0 - _TOP_PADDING - _BOTTOM_PADDING + _VERTICAL_GAP
+_ROW_PITCH = _ROW_HEIGHT * _BASE_HEIGHT
+_KEY_HEIGHT = _ROW_PITCH - _VERTICAL_GAP
+_PHYSICAL_KEY_WIDTH = _KEY_WIDTH - _HORIZONTAL_GAP
+
+HELIBOARD_DEFAULT_KEY_HEIGHT_RATIO = (
+    _KEY_HEIGHT * _MIN_HEIGHT_PER_WIDTH / _PHYSICAL_KEY_WIDTH
+)
+HELIBOARD_DEFAULT_HORIZONTAL_PITCH = _KEY_WIDTH / _PHYSICAL_KEY_WIDTH
+HELIBOARD_DEFAULT_ROW_PITCH_RATIO = _ROW_PITCH / _KEY_HEIGHT
+
+
+@dataclass(frozen=True)
+class TapGeometry:
+    """HeliBoard key geometry, with distances in physical key widths."""
+
+    key_height_ratio: float = HELIBOARD_DEFAULT_KEY_HEIGHT_RATIO
+    horizontal_pitch: float = HELIBOARD_DEFAULT_HORIZONTAL_PITCH
+    row_pitch_ratio: float = HELIBOARD_DEFAULT_ROW_PITCH_RATIO
+
+    @property
+    def vertical_pitch(self) -> float:
+        """Row pitch in key widths."""
+        return self.key_height_ratio * self.row_pitch_ratio
+
+
+DEFAULT_GEOMETRY = TapGeometry()
 
 
 @dataclass(frozen=True)
@@ -90,40 +143,34 @@ class FitResult:
     double_opportunities: int
     swap_opportunities: int
     height_width_ratio: float
+    completions_left_out: int
     skipped: bench_log.SkipCounts
     heliboard_before: int | None
-
-
-def layout_height_width_ratio(layout: Layout) -> float:
-    """The layout's key height-to-width ratio, averaged over its keys."""
-    ratios = [key.height / key.width for key in layout.keys]
-    return sum(ratios) / len(ratios)
 
 
 def offset_from_intended_key(
     tap: Tap,
     intended_letter: str,
     layout: Layout,
-    height_width_ratio: float | None = None,
+    geometry: TapGeometry | None = None,
 ) -> tuple[float, float]:
     """Offset of a logged tap from the intended key's centre, in key widths.
 
     ``bench_log.map_tap`` stores a tap at its registered key's centre plus the
     log's raw offsets.  The x offset is in key widths and the y offset is in
-    key heights; converting y to key widths uses the layout's key
-    height-to-width ratio.
+    key heights.  Registered and intended keys can be different keys: their
+    centres are one real key pitch apart per layout step, including the
+    horizontal and vertical gaps, not one touching ideal-key width.
     """
+    geometry = geometry or DEFAULT_GEOMETRY
     registered = layout.by_label[tap.aim.lower()]
     intended = layout.by_label[intended_letter.lower()]
-    ratio = (
-        layout_height_width_ratio(layout)
-        if height_width_ratio is None
-        else height_width_ratio
-    )
     raw_x = tap.x - registered.x
     raw_y = tap.y - registered.y
-    x = registered.x + raw_x * registered.width - intended.x
-    y = registered.y + raw_y * registered.width * ratio - intended.y
+    centre_x = (registered.x - intended.x) * geometry.horizontal_pitch
+    centre_y = (registered.y - intended.y) * geometry.vertical_pitch
+    x = centre_x + raw_x
+    y = centre_y + raw_y * geometry.key_height_ratio
     return x, y
 
 
@@ -212,31 +259,45 @@ def align_letters(
     return operations
 
 
-def _intended_word(
-    case: bench_log.Case, autocorrection: bench_log.LogAutocorrect | None
-) -> str | None:
-    """The word the taps were meant to spell, or None if it can't be chosen."""
-    commit = case.commit
-    tapped_count = len(case.taps)
-    if autocorrection is not None and _letter_sequence(
-        autocorrection.corrected_text
-    ):
-        return autocorrection.corrected_text
-    if case.picked_from_strip and _letter_sequence(commit.committed_text):
-        return commit.committed_text
-    committed = _letter_sequence(commit.committed_text)
-    if committed and len(committed) == tapped_count:
-        return commit.committed_text
-    return None
+def _intended_word(case: bench_log.Case) -> str | None:
+    """The right word the taps were meant to spell, or None if there is none."""
+    right = case.right
+    if not _letter_sequence(right):
+        return None
+    return right
+
+
+def is_prefix_completion(
+    intended_letters: str,
+    tapped_letters: str,
+    operations: Sequence[tuple[str, int | None, int | None]],
+) -> bool:
+    """Whether a strip pick just completes a prefix of the intended word."""
+    if len(intended_letters) <= len(tapped_letters):
+        return False
+    if intended_letters.startswith(tapped_letters):
+        return True
+    # The minimum-edit alignment may match a repeated letter to a later copy,
+    # so also accept an alignment where every tap is matched to the intended
+    # prefix and only the untyped suffix is left as trailing drops.
+    seen_drop = False
+    for kind, _intended_index, _tap_index in operations:
+        if kind == "drop":
+            seen_drop = True
+            continue
+        if seen_drop or kind == "insert":
+            return False
+    return True
 
 
 def measure_word(
     intended: str,
     taps: Sequence[Tap],
     layout: Layout,
-    height_width_ratio: float,
+    geometry: TapGeometry | None = None,
 ) -> WordStats:
     """Count aligned scatter residuals and typing errors for one word."""
+    geometry = geometry or DEFAULT_GEOMETRY
     intended_letters = _letter_sequence(intended)
     tapped_letters = "".join(tap.aim.lower() for tap in taps)
     operations = align_letters(intended_letters, tapped_letters)
@@ -259,7 +320,7 @@ def measure_word(
             tap,
             intended_letters[intended_index],
             layout,
-            height_width_ratio,
+            geometry,
         )
         matched += 1
         sum_x2 += x * x
@@ -283,19 +344,34 @@ def measure_word(
             continue
         if kind == "insert" and tap_index is not None:
             double += 1
-            # A doubled tap can also be a neighbour error on its intended
-            # letter.  Attribute it to the nearest aligned intended letter.
-            attributed = previous_intended
-            if attributed is None:
-                for later in operations[index + 1 :]:
-                    if later[1] is not None:
-                        attributed = later[1]
-                        break
-            if attributed is not None:
-                intended_letter = intended_letters[attributed]
-                registered = taps[tap_index].aim.lower()
-                if registered in neighbour_labels[intended_letter]:
-                    neighbour += 1
+            next_intended: int | None = None
+            for later in operations[index + 1 :]:
+                if later[1] is not None:
+                    next_intended = later[1]
+                    break
+            # An inserted tap that repeats a letter next to it is a double,
+            # not a neighbour error: e.g. the extra "a" in "messaage" sits
+            # beside "a" (and beside intended "s", whose neighbour it is).
+            aim = taps[tap_index].aim.lower()
+            adjacent_tapped = [
+                taps[other].aim.lower()
+                for other in (tap_index - 1, tap_index + 1)
+                if 0 <= other < len(taps)
+            ]
+            adjacent_intended = [
+                intended
+                for intended in (previous_intended, next_intended)
+                if intended is not None
+            ]
+            repeats = aim in adjacent_tapped or any(
+                intended_letters[intended] == aim
+                for intended in adjacent_intended
+            )
+            if not repeats and any(
+                aim in neighbour_labels[intended_letters[intended]]
+                for intended in adjacent_intended
+            ):
+                neighbour += 1
             continue
         if kind == "swap" and intended_index is not None and tap_index is not None:
             swap += 1
@@ -494,30 +570,39 @@ def run_fit(
     db_path: str | Path,
     heliboard_before: int | str | None = None,
     layout: Layout | None = None,
+    key_height_ratio: float | None = None,
 ) -> FitResult:
     """Load a typing log, measure its taps and fit the sloppiness levels."""
+    ratio = (
+        DEFAULT_GEOMETRY.key_height_ratio
+        if key_height_ratio is None
+        else float(key_height_ratio)
+    )
+    if not math.isfinite(ratio) or ratio <= 0.0:
+        raise ValueError("key height ratio must be positive and finite")
+    geometry = TapGeometry(key_height_ratio=ratio)
     layout = layout or load_layout(DEFAULT_LAYOUT)
     if isinstance(heliboard_before, str):
         heliboard_before = bench_log.parse_time(heliboard_before)
     data = bench_log.load_log(db_path)
     cases, skipped = bench_log.build_cases(data, layout)
-    autocorrections = bench_log.commit_autocorrections(
-        data.commits, data.autocorrections
-    )
     if heliboard_before is not None:
         cases = [
             case for case in cases if case.commit.time_ms < heliboard_before
         ]
-
-    ratio = layout_height_width_ratio(layout)
     measured: list[WordStats] = []
+    completions_left_out = 0
     for case in cases:
-        intended = _intended_word(case, autocorrections.get(case.commit.id))
+        intended = _intended_word(case)
         if intended is None:
             continue
-        if not _letter_sequence(intended):
+        intended_letters = _letter_sequence(intended)
+        tapped_letters = "".join(tap.aim.lower() for tap in case.taps)
+        operations = align_letters(intended_letters, tapped_letters)
+        if is_prefix_completion(intended_letters, tapped_letters, operations):
+            completions_left_out += 1
             continue
-        measured.append(measure_word(intended, case.taps, layout, ratio))
+        measured.append(measure_word(intended, case.taps, layout, geometry))
 
     if len(measured) < MIN_WORDS:
         raise ValueError(
@@ -548,7 +633,8 @@ def run_fit(
         swap_opportunities=sum(
             word.swap_opportunities for word in measured
         ),
-        height_width_ratio=ratio,
+        height_width_ratio=geometry.key_height_ratio,
+        completions_left_out=completions_left_out,
         skipped=skipped,
         heliboard_before=heliboard_before,
     )
@@ -568,6 +654,7 @@ def format_report(result: FitResult) -> str:
     """Format aggregate numbers and the suggested levels; no log text."""
     lines = [
         f"Words used: {result.words}",
+        f"Completions left out: {result.completions_left_out}",
         f"Taps used: {result.taps}",
         f"Letters aligned: {result.letters}",
         (
@@ -647,13 +734,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "milliseconds; default: all commits)"
         ),
     )
+    parser.add_argument(
+        "--key-height-ratio",
+        type=float,
+        default=None,
+        metavar="RATIO",
+        help=(
+            "HeliBoard key height divided by key width; default: the default "
+            f"portrait geometry value {HELIBOARD_DEFAULT_KEY_HEIGHT_RATIO:.6f}"
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        result = run_fit(args.database, heliboard_before=args.heliboard_before)
+        result = run_fit(
+            args.database,
+            heliboard_before=args.heliboard_before,
+            key_height_ratio=args.key_height_ratio,
+        )
     except (FileNotFoundError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
