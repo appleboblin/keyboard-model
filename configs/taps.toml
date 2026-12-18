@@ -1,8 +1,9 @@
 # How clean text becomes simulated taps on a phone keyboard.
 #
 # A level is chosen once per word, by weight; the weights sum to 1.  Scatter
-# is a Gaussian standard deviation in key widths, x and y separately, because
-# people miss sideways more than up and down.  Rates are per opportunity:
+# is a Gaussian standard deviation on the layout's grid of square keys, x and
+# y separately: scatter_x in key widths and scatter_y in key heights, the
+# units the phone feeds the model.  Rates are per opportunity:
 #   neighbour  per emitted tap, aimed at one of the key's neighbours
 #   drop       per letter
 #   double     per letter that was not dropped
