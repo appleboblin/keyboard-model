@@ -32,8 +32,11 @@ column.  ``--exact-tap-bonus`` adds a search-time log-probability bonus to the
 word spelled by the taps' nearest letters; ``--tap-temperature`` overrides the
 tap blend temperature for the run.  ``--dictionary`` reads a HeliBoard main
 binary dictionary and adds a gated-model table: known typed words (in the
-dictionary, restored by an undo, or kept as typed in an earlier English
-commit) keep the typed word, and unknown ones use the model's top word.
+dictionary, restored by the same correction in 3 undos, or kept as typed in an
+earlier English commit) keep the typed word, and unknown ones use the model's
+top word.  A word known only from undos blocks just the undone correction,
+until 3 English strip picks of that correction for the typed word (commits
+without an autocorrection row) lift the block and reset its undo count.
 """
 
 from __future__ import annotations
@@ -161,6 +164,7 @@ class Case:
     heliboard_space: str | None
     picked_from_strip: bool
     known: bool = False
+    undo_corrections: frozenset[str] = frozenset()
 
 
 def is_english(language: str) -> bool:
@@ -464,34 +468,98 @@ def load_dictionary(path: str | Path) -> frozenset[str]:
     return frozenset(words)
 
 
-def known_typed_words(
+def undo_restored_corrections(
     commits: Sequence[LogCommit],
-    dictionary_words: frozenset[str],
-    undos: Sequence[LogUndo] = (),
-) -> dict[int, bool]:
-    """Whether each commit's typed word was known before that commit.
+    undos: Sequence[LogUndo],
+    autocorrections: Sequence[LogAutocorrect] = (),
+) -> dict[int, frozenset[str]]:
+    """The lowercased corrected words blocked for each commit's typed word.
 
-    A typed word is known if, ignoring case, it is in the dictionary, was
-    restored by an undo at or before the commit, or was kept as typed in an
-    earlier English commit (used_index -1 with committed_text equal to
-    typed_text).
+    For each (corrected, restored) pair, the block starts at the 3rd undo with
+    those texts (ignoring case) and is active from that undo's time_ms onward.
+    While a correction is blocked for a typed word, each English hand pick
+    that commits that correction for that typed word from the strip
+    (used_index >= 0, committed_text equal to the correction ignoring case,
+    and no autocorrection row) counts as a pick.  The 3rd pick lifts the block
+    from that commit's time_ms onward and resets the pair's undo count to 0,
+    so 3 new undos block it again.
     """
-    ordered = sorted(commits, key=lambda item: (item.time_ms, item.id))
+    autocorrected = commit_autocorrections(commits, autocorrections)
     ordered_undos = sorted(undos, key=lambda item: (item.time_ms, item.id))
-    known_words: set[str] = set()
-    known: dict[int, bool] = {}
+    ordered_commits = sorted(commits, key=lambda item: (item.time_ms, item.id))
+    undo_counts: dict[tuple[str, str], int] = {}
+    blocked: set[tuple[str, str]] = set()
+    pick_counts: dict[tuple[str, str], int] = {}
+    corrections: dict[int, frozenset[str]] = {}
     undo_index = 0
-    for commit in ordered:
+    for commit in ordered_commits:
         while (
             undo_index < len(ordered_undos)
             and ordered_undos[undo_index].time_ms <= commit.time_ms
         ):
-            restored = ordered_undos[undo_index].restored_text.lower()
-            if restored:
-                known_words.add(restored)
+            undo = ordered_undos[undo_index]
             undo_index += 1
+            restored = undo.restored_text.lower()
+            if not restored:
+                continue
+            pair = (restored, undo.corrected_text.lower())
+            count = undo_counts.get(pair, 0) + 1
+            undo_counts[pair] = count
+            if count == 3 and pair not in blocked:
+                blocked.add(pair)
+                pick_counts[pair] = 0
         typed = commit.typed_text.lower()
-        known[commit.id] = typed in dictionary_words or typed in known_words
+        blocked_for_typed = {
+            corrected for restored, corrected in blocked if restored == typed
+        }
+        committed = commit.committed_text.lower()
+        if (
+            is_english(commit.language)
+            and commit.used_index >= 0
+            and commit.id not in autocorrected
+            and committed in blocked_for_typed
+        ):
+            pair = (typed, committed)
+            picks = pick_counts.get(pair, 0) + 1
+            if picks == 3:
+                blocked.discard(pair)
+                undo_counts[pair] = 0
+                pick_counts[pair] = 0
+            else:
+                pick_counts[pair] = picks
+        corrections[commit.id] = frozenset(
+            corrected for restored, corrected in blocked if restored == typed
+        )
+    return corrections
+
+
+def known_typed_words(
+    commits: Sequence[LogCommit],
+    dictionary_words: frozenset[str],
+    undos: Sequence[LogUndo] = (),
+    autocorrections: Sequence[LogAutocorrect] = (),
+) -> dict[int, bool]:
+    """Whether each commit's typed word was known before that commit.
+
+    A typed word is known if, ignoring case, it is in the dictionary, has a
+    correction currently blocked for it by at least 3 undos at or before the
+    commit (from the 3rd undo's time_ms onward, until 3 English strip picks
+    of that correction lift the block), or was kept as typed in an earlier
+    English commit (used_index -1 with committed_text equal to typed_text).
+    """
+    ordered = sorted(commits, key=lambda item: (item.time_ms, item.id))
+    restored_corrections = undo_restored_corrections(
+        commits, undos, autocorrections
+    )
+    known_words: set[str] = set()
+    known: dict[int, bool] = {}
+    for commit in ordered:
+        typed = commit.typed_text.lower()
+        known[commit.id] = (
+            typed in dictionary_words
+            or typed in known_words
+            or bool(restored_corrections[commit.id])
+        )
         if (
             is_english(commit.language)
             and commit.used_index == -1
@@ -840,11 +908,14 @@ class GroupTally:
         case: Case,
         guesses: Sequence[str],
         heliboard_scored: bool,
+        known: bool | None = None,
     ) -> None:
         """Count the gated model: a known typed word keeps the typed word."""
+        if known is None:
+            known = gated_known(case, guesses)
         right = case.right.lower()
         gated_word = (
-            case.commit.typed_text if case.known else (guesses[0] if guesses else "")
+            case.commit.typed_text if known else (guesses[0] if guesses else "")
         )
         gated_top3: list[str] = []
         seen: set[str] = set()
@@ -877,6 +948,21 @@ class GroupTally:
             self.breaks += 1
 
 
+def gated_known(case: Case, guesses: Sequence[str]) -> bool:
+    """Whether the gated model treats the typed word as known.
+
+    Dictionary and earlier-typed knowledge always applies.  Knowledge from
+    undos only blocks the undone correction, so it applies only when the
+    model's top word is one of those corrections (ignoring case).
+    """
+    if case.known:
+        return True
+    if not case.undo_corrections or not guesses:
+        return False
+    top = guesses[0].lower()
+    return bool(top) and top in case.undo_corrections
+
+
 class Tally:
     """Counts split by whether the typed word was already the right word."""
 
@@ -907,9 +993,10 @@ class Tally:
         )
         group.add(case, guesses, heliboard_scored, self.can_produce)
         self.total.add(case, guesses, heliboard_scored, self.can_produce)
-        known_group = self.known_groups[GROUP_KNOWN if case.known else GROUP_UNKNOWN]
-        known_group.add_gated(case, guesses, heliboard_scored)
-        self.known_total.add_gated(case, guesses, heliboard_scored)
+        known = gated_known(case, guesses)
+        known_group = self.known_groups[GROUP_KNOWN if known else GROUP_UNKNOWN]
+        known_group.add_gated(case, guesses, heliboard_scored, known)
+        self.known_total.add_gated(case, guesses, heliboard_scored, known)
 
 
 class ModelScorer:
@@ -1089,9 +1176,21 @@ def run_bench(
     data = load_log(db_path)
     cases, skipped = build_cases(data, layout)
     if dictionary_words is not None:
-        known = known_typed_words(data.commits, dictionary_words, data.undos)
+        known = known_typed_words(
+            data.commits,
+            dictionary_words,
+            autocorrections=data.autocorrections,
+        )
+        undo_corrections = undo_restored_corrections(
+            data.commits, data.undos, data.autocorrections
+        )
         cases = [
-            replace(case, known=known[case.commit.id]) for case in cases
+            replace(
+                case,
+                known=known[case.commit.id],
+                undo_corrections=undo_corrections[case.commit.id],
+            )
+            for case in cases
         ]
     elapsed = 0.0
     examples = None
@@ -1326,13 +1425,21 @@ def format_report(result: BenchResult) -> str:
         lines.append("")
         lines.append(
             "Known typed words are in the dictionary (ignoring case), were "
-            "restored by an undo, or were kept as typed in an earlier English "
-            "commit (used_index -1 with committed_text equal to typed_text); the "
-            "gated model keeps them. Unknown typed words use the model's top "
-            "word. Gated model top 3 right is the gated top word followed by the "
-            "model's guesses, without duplicates, cut to 3. Gated Fixes/Breaks "
-            "compare the gated top word with HeliBoard's space on the "
-            "HeliBoard-scored words only."
+            "restored from the same corrected word by 3 undos at or before the "
+            "commit, or were kept as typed in an earlier English commit "
+            "(used_index -1 with committed_text equal to typed_text); the gated "
+            "model keeps them. A word known only from undos blocks just that "
+            "correction: it keeps the typed word only when the model's top word "
+            "equals the undone correction, and otherwise uses the model's top "
+            "word. While a correction is blocked for a typed word, 3 English "
+            "strip picks of that correction for that typed word (used_index >= "
+            "0 with committed_text equal to the correction and no "
+            "autocorrection row) lift the block from the 3rd pick's time "
+            "onward and reset the pair's undo count. "
+            "Unknown typed words use the model's top word. Gated model "
+            "top 3 right is the gated top word followed by the model's guesses, "
+            "without duplicates, cut to 3. Gated Fixes/Breaks compare the gated "
+            "top word with HeliBoard's space on the HeliBoard-scored words only."
         )
         lines.append("")
     lines.append(
