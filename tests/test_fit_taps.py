@@ -193,10 +193,10 @@ def test_default_key_height_ratio_comes_from_heliboard_portrait_geometry(
     fitted_simulator,
 ):
     result, report = fitted_simulator
+    assert result.height_width_ratio == pytest.approx(HELIBOARD_RATIO)
     assert fit_taps.HELIBOARD_DEFAULT_KEY_HEIGHT_RATIO == pytest.approx(
         HELIBOARD_RATIO
     )
-    assert result.height_width_ratio == pytest.approx(HELIBOARD_RATIO)
     assert f"key height-to-width ratio = {HELIBOARD_RATIO:.6f}" in report
 
 
@@ -273,7 +273,7 @@ def test_geometry_conversion_for_tap_registered_on_neighbouring_key():
     assert y == pytest.approx(-0.2 * 1.25)
 
     # The neighbour is counted as a neighbour error, not a scatter match.
-    stats = fit_taps.measure_word("g", (tap,), LAYOUT)
+    stats = fit_taps.measure_word("g", (tap,), LAYOUT, HELIBOARD_RATIO)
     assert stats.neighbour == 1
     assert stats.matched == 0
 
@@ -304,7 +304,7 @@ def test_double_repeating_adjacent_letter_is_not_a_neighbour_error():
         )
         for letter in "messaage"
     )
-    stats = fit_taps.measure_word("message", taps, LAYOUT)
+    stats = fit_taps.measure_word("message", taps, LAYOUT, HELIBOARD_RATIO)
     assert stats.double == 1
     assert stats.neighbour == 0
     assert stats.drop == 0
@@ -320,7 +320,7 @@ def test_insert_not_repeating_checks_the_letter_it_sits_beside():
         )
         for letter in "tjhe"
     )
-    stats = fit_taps.measure_word("the", taps, LAYOUT)
+    stats = fit_taps.measure_word("the", taps, LAYOUT, HELIBOARD_RATIO)
     assert stats.double == 1
     assert stats.neighbour == 1
 

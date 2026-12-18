@@ -97,6 +97,17 @@ class TapGeometry:
 DEFAULT_GEOMETRY = TapGeometry()
 
 
+def _geometry(value: TapGeometry | float | None) -> TapGeometry:
+    if value is None:
+        return DEFAULT_GEOMETRY
+    if isinstance(value, TapGeometry):
+        return value
+    ratio = float(value)
+    if not math.isfinite(ratio) or ratio <= 0.0:
+        raise ValueError("key height ratio must be positive and finite")
+    return TapGeometry(key_height_ratio=ratio)
+
+
 @dataclass(frozen=True)
 class WordStats:
     """Aggregate measurements for one qualifying word; no text is kept."""
@@ -152,7 +163,7 @@ def offset_from_intended_key(
     tap: Tap,
     intended_letter: str,
     layout: Layout,
-    geometry: TapGeometry | None = None,
+    geometry: TapGeometry | float | None = None,
 ) -> tuple[float, float]:
     """Offset of a logged tap from the intended key's centre, in key widths.
 
@@ -160,9 +171,10 @@ def offset_from_intended_key(
     log's raw offsets.  The x offset is in key widths and the y offset is in
     key heights.  Registered and intended keys can be different keys: their
     centres are one real key pitch apart per layout step, including the
-    horizontal and vertical gaps, not one touching ideal-key width.
+    horizontal and vertical gaps, not one touching ideal-key width.  A float
+    geometry is shorthand for a key height-to-width ratio.
     """
-    geometry = geometry or DEFAULT_GEOMETRY
+    geometry = _geometry(geometry)
     registered = layout.by_label[tap.aim.lower()]
     intended = layout.by_label[intended_letter.lower()]
     raw_x = tap.x - registered.x
@@ -294,10 +306,10 @@ def measure_word(
     intended: str,
     taps: Sequence[Tap],
     layout: Layout,
-    geometry: TapGeometry | None = None,
+    geometry: TapGeometry | float | None = None,
 ) -> WordStats:
     """Count aligned scatter residuals and typing errors for one word."""
-    geometry = geometry or DEFAULT_GEOMETRY
+    geometry = _geometry(geometry)
     intended_letters = _letter_sequence(intended)
     tapped_letters = "".join(tap.aim.lower() for tap in taps)
     operations = align_letters(intended_letters, tapped_letters)
@@ -573,14 +585,7 @@ def run_fit(
     key_height_ratio: float | None = None,
 ) -> FitResult:
     """Load a typing log, measure its taps and fit the sloppiness levels."""
-    ratio = (
-        DEFAULT_GEOMETRY.key_height_ratio
-        if key_height_ratio is None
-        else float(key_height_ratio)
-    )
-    if not math.isfinite(ratio) or ratio <= 0.0:
-        raise ValueError("key height ratio must be positive and finite")
-    geometry = TapGeometry(key_height_ratio=ratio)
+    geometry = _geometry(key_height_ratio)
     layout = layout or load_layout(DEFAULT_LAYOUT)
     if isinstance(heliboard_before, str):
         heliboard_before = bench_log.parse_time(heliboard_before)
