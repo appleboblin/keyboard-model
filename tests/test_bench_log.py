@@ -414,7 +414,6 @@ def test_heliboard_space_uses_autocorrection_typed_word_and_counts_strip_picks(t
     )
     assert "HeliBoard's space right" in report
     assert "Words picked from the strip: 1 of 3" in report
-    assert "offered[1]" not in report
 
 
 def test_taps_match_the_typed_word_and_drop_uncommitted_rows(tmp_path):
@@ -1469,25 +1468,28 @@ def test_strip_comparison_counts_heli_added_and_lost_and_next_words(
     right_group = result.tally.groups[bench_log.GROUP_RIGHT]
     differs = result.tally.groups[bench_log.GROUP_DIFFERS]
     total = result.tally.total
+    # The typed word is offered[0] and not on the visible strip, so the
+    # already-right "store" is not counted for HeliBoard or the model.
     assert (
         right_group.heliboard_strip_right,
         right_group.model_strip_right,
         right_group.model_adds_right,
         right_group.model_loses_right,
-    ) == (1, 1, 0, 0)
+    ) == (0, 0, 0, 0)
     assert (
         differs.heliboard_strip_right,
         differs.model_strip_right,
         differs.model_adds_right,
         differs.model_loses_right,
-    ) == (1, 1, 1, 1)
+    ) == (1, 2, 1, 0)
     assert (total.heliboard_words, total.heliboard_strip_right, total.model_strip_right) == (
         3,
-        2,
+        1,
         2,
     )
-    assert (total.model_adds_right, total.model_loses_right) == (1, 1)
+    assert (total.model_adds_right, total.model_loses_right) == (1, 0)
     assert (result.tally.next_words.commits, result.tally.next_words.top3) == (4, 3)
+    assert result.tally.next_words.left_out == 0
     assert len(next_calls) == 4
     assert all(taps == () for _, taps in next_calls)
     assert [context for context, _ in next_calls] == ["a ", "b ", "c ", "d "]
@@ -1500,12 +1502,11 @@ def test_strip_comparison_counts_heli_added_and_lost_and_next_words(
     )[1].split("Next words", 1)[0]
     strip_lines = strip_section.splitlines()
     right_line = next(line for line in strip_lines if line.startswith(bench_log.GROUP_RIGHT))
-    assert "1/1 (100.0%)" in right_line
     assert right_line.split()[-8:] == [
-        "1/1",
-        "(100.0%)",
-        "1/1",
-        "(100.0%)",
+        "0/1",
+        "(0.0%)",
+        "0/1",
+        "(0.0%)",
         "0/1",
         "(0.0%)",
         "0/1",
@@ -1517,38 +1518,46 @@ def test_strip_comparison_counts_heli_added_and_lost_and_next_words(
     assert differs_line.split()[-8:] == [
         "1/2",
         "(50.0%)",
+        "2/2",
+        "(100.0%)",
         "1/2",
         "(50.0%)",
-        "1/2",
-        "(50.0%)",
-        "1/2",
-        "(50.0%)",
+        "0/2",
+        "(0.0%)",
     ]
     all_line = next(line for line in strip_lines if line.startswith("all"))
     assert all_line.split()[-8:] == [
-        "2/3",
-        "(66.7%)",
+        "1/3",
+        "(33.3%)",
         "2/3",
         "(66.7%)",
         "1/3",
         "(33.3%)",
-        "1/3",
-        "(33.3%)",
+        "0/3",
+        "(0.0%)",
     ]
-    assert "Next words (every English commit, 20-character context, no taps):" in report
-    assert "Committed word in model top 3: 3/4 (75.0%)" in report
+    assert (
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    ) in report
+    assert "Right word in model top 3: 3/4 (75.0%)" in report
+    assert "Left out (right word is not a word): 0" in report
+    assert "user-history word that matches the typed word stays ahead" in report
     for private in ("wrold", "store", "world", "bird"):
         assert private not in report
 
 
 def test_strip_words_follow_casing_and_duplicate_rules():
-    assert bench_log.heliboard_strip(["a", "b", "c", "d"]) == ("a", "b", "c")
+    assert bench_log.heliboard_strip(["a", "b", "c", "d"]) == ("b", "c", "d")
+    assert bench_log.heliboard_strip(["typed"]) == ()
     assert bench_log.model_strip(
         ["Store", "shop", "third"],
         ["store", "SHOP", "store", "new", "later"],
-    ) == ("Store", "shop", "new")
-    assert bench_log.model_strip(["a", "b"], []) == ("a", "b")
-    assert bench_log.model_strip([], ["first", "second"]) == ("first",)
+    ) == ("shop", "new", "later")
+    assert bench_log.model_strip(["a", "b"], []) == ("b",)
+    assert bench_log.model_strip(
+        [], ["first", "second", "third", "fourth"]
+    ) == ("first", "second", "third")
 
 
 def test_next_word_scoring_uses_last_20_chars_no_taps_without_cases(
@@ -1582,6 +1591,128 @@ def test_next_word_scoring_uses_last_20_chars_no_taps_without_cases(
     assert calls == [(context[-20:], ())]
     assert result.tally.total.words == 0
     assert (result.tally.next_words.commits, result.tally.next_words.top3) == (1, 1)
+    assert result.tally.next_words.left_out == 0
     assert result.searches == 1
     report = bench_log.format_report(result)
-    assert "Committed word in model top 3: 1/1 (100.0%)" in report
+    assert "Right word in model top 3: 1/1 (100.0%)" in report
+    assert "Left out (right word is not a word): 0" in report
+
+
+def test_heliboard_strip_skips_typed_slot_with_pr99_tired_case():
+    # From HeliBoard PR #99's table: typed "tired" has the visible strip
+    # "tires / fired / tried"; offered[0] is the typed word, not on the strip.
+    offered = ["tired", "tires", "fired", "tried"]
+    assert bench_log.heliboard_strip(offered) == ("tires", "fired", "tried")
+    case = bench_log.Case(
+        commit=bench_log.LogCommit(
+            id=1,
+            time_ms=1_000,
+            language="en-US",
+            typed_text="tired",
+            committed_text="tired",
+            context_before="I am ",
+            offered=tuple(offered),
+            used_index=-1,
+        ),
+        right="tired",
+        taps=(),
+        heliboard_space="tired",
+        picked_from_strip=False,
+    )
+    tally = bench_log.Tally()
+    tally.add(case, ["tires", "fired", "tried"])
+    assert tally.total.heliboard_strip_right == 0
+    assert tally.total.model_strip_right == 0
+
+
+def test_model_strip_keeps_heli_choice_then_all_new_model_words():
+    offered = ["stroe", "stroke", "strew", "store", "stark"]
+    # Two new model words both go ahead of the remaining offered[2:] words.
+    assert bench_log.model_strip(
+        offered, ["stork", "strong", "strew", "store"]
+    ) == ("stroke", "stork", "strong")
+    # With one new model word, remaining offered[2:] fills the third slot.
+    assert bench_log.model_strip(offered, ["stork"]) == (
+        "stroke",
+        "stork",
+        "strew",
+    )
+
+
+def test_next_words_use_right_word_after_undo(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "teh", "the", "I saw ", ["teh", "the"], -1),
+        ],
+        letters=[],
+        autocorrections=[(1_050, "teh", "the")],
+        undos=[(1_500, "the", "teh")],
+    )
+    calls = []
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            calls.append((context_before, tuple(taps)))
+            return ["other", "teh", "third"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    result = bench_log.run_bench(path, model)
+    assert calls == [("I saw ", ())]
+    assert result.tally.next_words.commits == 1
+    assert result.tally.next_words.top3 == 1
+    assert "Right word in model top 3: 1/1 (100.0%)" in bench_log.format_report(
+        result
+    )
+
+
+def test_next_words_leave_out_non_word_right_words(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "", "next", "a ", ["next"], 0),
+            (2_000, "en-US", "", "😀", "b ", ["😀"], 0),
+            (3_000, "en-US", "", "", "c ", [""], 0),
+            (4_000, "zh-Hant", "", "你好", "d ", ["你好"], 0),
+        ],
+        letters=[],
+    )
+    calls = []
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            calls.append((context_before, tuple(taps)))
+            return ["next", "other", "third"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    result = bench_log.run_bench(path, model)
+    assert calls == [("a ", ())]
+    assert (result.tally.next_words.commits, result.tally.next_words.top3) == (
+        1,
+        1,
+    )
+    assert result.tally.next_words.left_out == 2
+    assert result.searches == 1
+    report = bench_log.format_report(result)
+    assert "Right word in model top 3: 1/1 (100.0%)" in report
+    assert "Left out (right word is not a word): 2" in report
