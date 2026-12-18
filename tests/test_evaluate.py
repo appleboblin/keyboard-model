@@ -363,7 +363,7 @@ def test_a_changed_tap_config_stops_the_evaluation(trained, tmp_path):  # noqa: 
     shutil.copytree(trained, run)
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
     edited = tmp_path / "taps.toml"
-    original = Path(manifest["config"]["resolved"]["tap_config_path"])
+    original = run / manifest["config"]["resolved"]["tap_config_path"]
     edited.write_text(original.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
     manifest["config"]["resolved"]["tap_config_path"] = str(edited)
     manifest["taps"]["config_path"] = str(edited)

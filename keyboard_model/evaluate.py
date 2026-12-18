@@ -907,7 +907,7 @@ class LoadedRun:
     hash_dir: Path | None = None
 
 
-def _check_files_unchanged(manifest: dict[str, Any]) -> None:
+def _check_files_unchanged(manifest: dict[str, Any], run_dir: str | Path) -> None:
     """The split and the taps are rebuilt from files on disk; if any changed
     since training, the held-out words or the taps would silently differ."""
     resolved = manifest["config"]["resolved"]
@@ -918,18 +918,18 @@ def _check_files_unchanged(manifest: dict[str, Any]) -> None:
     changed = [name for name, (path, sha) in recorded.items() if sha256_file(path) != sha]
     if changed:
         raise RuntimeError(f"changed since the run trained: {', '.join(changed)}")
-    run_tap_paths(manifest)
+    run_tap_paths(manifest, run_dir)
 
 
 def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> LoadedRun:
     """A checkpoint with the tokenizer, taps and held-out split it trained with."""
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
-    _check_files_unchanged(manifest)
+    _check_files_unchanged(manifest, run)
     checkpoint = checkpoint or run / "final.pt"
     model, _ = load_model(checkpoint, device)
     resolved = manifest["config"]["resolved"]
     tokenizer = load_tokenizer(resolved["tokenizer_path"])
-    tap_config_path, layout_path = run_tap_paths(manifest)
+    tap_config_path, layout_path = run_tap_paths(manifest, run)
     layout = load_layout(layout_path)
     tap_config = load_tap_config(tap_config_path)
     # Rebuilding with the run's own settings and seed gives the same split, so

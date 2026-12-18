@@ -280,7 +280,7 @@ def sample(
     """Five next-word and five typo examples from one run."""
     run_dir = Path(run_dir)
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
-    tap_config_path, layout_path = run_tap_paths(manifest)
+    tap_config_path, layout_path = run_tap_paths(manifest, run_dir)
     if checkpoint is None:
         checkpoint = (
             run_dir / "final.pt" if (run_dir / "final.pt").is_file() else run_dir / "latest.pt"

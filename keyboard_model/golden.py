@@ -568,10 +568,10 @@ def _load_golden_run(
     run: Path, log: Callable[[str], None]
 ) -> tuple[TokenizerInfo, Examples, Layout, TapConfig, int, Path, str]:
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
-    _check_files_unchanged(manifest)
+    _check_files_unchanged(manifest, run)
     resolved = manifest["config"]["resolved"]
     tokenizer = load_tokenizer(resolved["tokenizer_path"])
-    tap_config_path, layout_path = run_tap_paths(manifest)
+    tap_config_path, layout_path = run_tap_paths(manifest, run)
     layout = load_layout(layout_path)
     layout_source_path = Path(
         manifest["taps"].get("layout_source_path", layout_path)
