@@ -24,7 +24,7 @@ from keyboard_model.taps import (
 
 ROOT = Path(__file__).resolve().parents[1]
 LAYOUT = load_layout(ROOT / "configs" / "layouts" / "qwerty.toml")
-CONFIG = load_tap_config(ROOT / "configs" / "taps.toml")
+CONFIG = load_tap_config(ROOT / "tests" / "data" / "taps-guessed.toml")
 # HeliBoard default portrait geometry: key height / key width.
 HELIBOARD_RATIO = 0.2060375 * 0.618 / 0.08911
 
