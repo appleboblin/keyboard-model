@@ -67,17 +67,67 @@ def make_log(
     letters: list[tuple],
     undos: list[tuple] = (),
     autocorrections: list[tuple] = (),
+    with_predicted: bool = False,
 ) -> Path:
     """Write a small synthetic log with HeliBoard's exported schema."""
     db = sqlite3.connect(path)
     try:
         db.executescript(SCHEMA)
-        for time_ms, language, typed, committed, context, offered, used in commits:
+        if with_predicted:
             db.execute(
-                "INSERT INTO commits (time_ms, language, typed_text, committed_text, "
-                "context_before, offered, used_index) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (time_ms, language, typed, committed, context, json.dumps(offered), used),
+                "ALTER TABLE commits ADD COLUMN predicted TEXT NOT NULL DEFAULT ''"
             )
+        for commit in commits:
+            if len(commit) == 8:
+                if not with_predicted:
+                    raise ValueError("predicted commit needs with_predicted=True")
+                (
+                    time_ms,
+                    language,
+                    typed,
+                    committed,
+                    context,
+                    offered,
+                    used,
+                    predicted,
+                ) = commit
+            else:
+                time_ms, language, typed, committed, context, offered, used = commit
+                predicted = []
+            if with_predicted:
+                predicted_text = (
+                    "" if not predicted else json.dumps(predicted)
+                )
+                db.execute(
+                    "INSERT INTO commits (time_ms, language, typed_text, "
+                    "committed_text, context_before, offered, used_index, predicted) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        time_ms,
+                        language,
+                        typed,
+                        committed,
+                        context,
+                        json.dumps(offered),
+                        used,
+                        predicted_text,
+                    ),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO commits (time_ms, language, typed_text, "
+                    "committed_text, context_before, offered, used_index) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        time_ms,
+                        language,
+                        typed,
+                        committed,
+                        context,
+                        json.dumps(offered),
+                        used,
+                    ),
+                )
         for time_ms, letter, x, y in letters:
             db.execute(
                 "INSERT INTO letters (time_ms, letter, x_offset, y_offset) "
@@ -1717,6 +1767,237 @@ def test_next_words_leave_out_non_word_right_words(tmp_path, monkeypatch):
     report = bench_log.format_report(result)
     assert "Right word in model top 3: 1/1 (100.0%)" in report
     assert "Left out (right word is not a word): 2" in report
+
+
+def test_next_words_with_predicted_column_compare_heliboard_and_model(
+    tmp_path, monkeypatch
+):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # The undo makes "teh" the right word; HeliBoard predicted it in capitals.
+            (1_000, "en-US", "teh", "the", "a ", ["teh", "the"], -1, ["TEH", "tea", "ten"]),
+            # Both top 3 lists contain the right word.
+            (2_000, "en-US", "store", "store", "b ", ["store"], -1, ["shore", "store", "stop"]),
+            # The right word is fourth in predicted, so only the model has it.
+            (3_000, "en-US", "", "fox", "c ", ["fox"], 0, ["cat", "dog", "bird", "fox"]),
+            # An empty predicted value is left out.
+            (4_000, "en-US", "", "world", "d ", ["world"], 0, []),
+            # Non-English commits are ignored.
+            (5_000, "zh-Hant", "", "你好", "e ", ["你好"], 0, ["你好"]),
+            # A non-word right word is left out after the predicted filter.
+            (6_000, "en-US", "", "😀", "f ", ["😀"], 0, ["smile", "happy"]),
+        ],
+        letters=[],
+        autocorrections=[(1_050, "teh", "the")],
+        undos=[(1_500, "the", "teh")],
+        with_predicted=True,
+    )
+    next_guesses = {
+        "a ": ["other", "wrong", "nope"],
+        "b ": ["store", "other"],
+        "c ": ["fox", "frog", "far"],
+        "d ": ["world", "other"],
+    }
+    calls = []
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            calls.append((context_before, tuple(taps)))
+            return next_guesses[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    data = bench_log.load_log(path)
+    assert data.has_predicted_column is True
+    assert [commit.predicted for commit in data.commits] == [
+        ("TEH", "tea", "ten"),
+        ("shore", "store", "stop"),
+        ("cat", "dog", "bird", "fox"),
+        (),
+        ("你好",),
+        ("smile", "happy"),
+    ]
+    result = bench_log.run_bench(path, model)
+    next_words = result.tally.next_words
+    assert calls == [("a ", ()), ("b ", ()), ("c ", ()), ("d ", ())]
+    assert result.searches == 4
+    assert next_words.predicted_commits == 4
+    assert (next_words.commits, next_words.top3, next_words.left_out) == (4, 3, 1)
+    assert (
+        next_words.comparison_commits,
+        next_words.comparison_top3,
+        next_words.heliboard_top3,
+    ) == (3, 2, 2)
+    assert (next_words.model_adds, next_words.model_loses) == (1, 1)
+    assert bench_log.heliboard_prediction_strip(
+        ["one", "two", "three", "four"]
+    ) == ("one", "two", "three")
+
+    report = bench_log.format_report(result)
+    assert (
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    ) in report
+    assert "Right word in model top 3: 3/4 (75.0%)" in report
+    assert "Left out (right word is not a word): 1" in report
+    assert "English commits with non-empty predicted: 4" in report
+    assert "Commits: 3" in report
+    assert "HeliBoard top-3 right: 2/3 (66.7%)" in report
+    assert "Model top-3 right: 2/3 (66.7%)" in report
+    assert "Model adds: 1/3 (33.3%)" in report
+    assert "Model loses: 1/3 (33.3%)" in report
+    assert "predicted column is missing" not in report
+    assert "SuggestedWords.wordCountToShow" in report
+    assert "SuggestionStripView" in report
+    assert "SuggestionStripLayoutHelper" in report
+    assert "predicted[:3]" in report
+    assert "HeliBoard #118" in report
+    assert "#116" in report
+    assert "not a clean HeliBoard-vs-model baseline" in report
+    for private in ("TEH", "store", "fox", "smile", "你好"):
+        assert private not in report
+
+
+def test_migrated_predicted_column_keeps_model_only_output_without_comparison(
+    tmp_path, monkeypatch
+):
+    # HeliBoard #116's migration adds predicted with '' on every old row.
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "", "next", "a ", ["next"], 0, []),
+            (2_000, "en-US", "", "world", "b ", ["world"], 0, []),
+            (3_000, "zh-Hant", "", "你好", "c ", ["你好"], 0, []),
+        ],
+        letters=[],
+        with_predicted=True,
+    )
+    next_guesses = {
+        "a ": ["other", "next"],
+        "b ": ["wrong", "other"],
+    }
+    calls = []
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            calls.append((context_before, tuple(taps)))
+            return next_guesses[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    data = bench_log.load_log(path)
+    assert data.has_predicted_column is True
+    assert all(commit.predicted == () for commit in data.commits)
+    result = bench_log.run_bench(path, model)
+    next_words = result.tally.next_words
+    assert calls == [("a ", ()), ("b ", ())]
+    assert (next_words.commits, next_words.top3, next_words.left_out) == (2, 1, 0)
+    assert next_words.predicted_commits == 0
+    assert next_words.comparison_commits == 0
+    report = bench_log.format_report(result)
+    assert (
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    ) in report
+    assert "Right word in model top 3: 1/2 (50.0%)" in report
+    assert "Left out (right word is not a word): 0" in report
+    assert "English commits with non-empty predicted: 0" in report
+    assert "predicted column is missing" not in report
+    assert "HeliBoard top-3 right" not in report
+    assert "Next-word comparison" not in report
+    assert "Model adds: " not in report
+    assert "Model loses: " not in report
+
+
+def test_next_words_without_predicted_column_keep_old_output_and_say_missing(
+    tmp_path, monkeypatch
+):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "", "next", "a ", ["next"], 0),
+            (2_000, "en-US", "", "world", "b ", ["world"], 0),
+        ],
+        letters=[],
+    )
+    next_guesses = {
+        "a ": ["other", "next"],
+        "b ": ["wrong", "other"],
+    }
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return next_guesses[context_before]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    data = bench_log.load_log(path)
+    assert data.has_predicted_column is False
+    assert all(commit.predicted == () for commit in data.commits)
+    result = bench_log.run_bench(path, model)
+    next_words = result.tally.next_words
+    assert (next_words.commits, next_words.top3, next_words.left_out) == (2, 1, 0)
+    assert next_words.predicted_commits == 0
+    report = bench_log.format_report(result)
+    assert (
+        "Next words (English commits with a word as the right word, "
+        "20-character context, no taps):"
+    ) in report
+    assert "Right word in model top 3: 1/2 (50.0%)" in report
+    assert "Left out (right word is not a word): 0" in report
+    assert "HeliBoard predicted column is missing from this log." in report
+    assert "HeliBoard top-3 right" not in report
+    assert "SuggestedWords" not in report
+
+
+def test_bad_predicted_cell_error_names_only_table_id_and_column(tmp_path):
+    path = make_log(
+        tmp_path / "predicted.db",
+        commits=[(1_000, "en-US", "teh", "the", "", ["teh", "the"], 1, ["the"])],
+        letters=[],
+        with_predicted=True,
+    )
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "UPDATE commits SET predicted = CAST(? AS TEXT) WHERE id = 1",
+            (b"not json secret_predicted",),
+        )
+        db.commit()
+    with pytest.raises(ValueError) as caught:
+        bench_log.load_log(path)
+    message = str(caught.value)
+    assert "commits" in message
+    assert "1" in message
+    assert "predicted" in message
+    assert "secret_predicted" not in message
 
 
 def _agreement_scorer(data_by_context):
