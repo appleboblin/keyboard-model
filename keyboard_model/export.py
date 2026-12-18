@@ -31,7 +31,7 @@ from .llama_backend import (
     check_letters_match_gguf,
     write_letter_embeddings,
 )
-from .manifest import sha256_file, write_manifest
+from .manifest import run_tap_paths, sha256_file, write_manifest
 from .model import ModelConfig
 from .predict import NEXT_WORD_PROMPTS, sample
 from .tokenizer import SPECIAL_TOKENS
@@ -302,6 +302,7 @@ def run_export(
     output_dir = (output_dir or run_dir).resolve()
     manifest_path = run_dir / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    run_tap_paths(manifest)
     if checkpoint is None:
         checkpoint = (
             run_dir / "final.pt" if (run_dir / "final.pt").is_file() else run_dir / "latest.pt"

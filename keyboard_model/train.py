@@ -19,13 +19,14 @@ import multiprocessing
 import os
 import queue
 import random
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import traceback
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -42,13 +43,15 @@ from .data import (
     load_or_build_examples,
     load_tokenizer,
 )
-from .manifest import read_manifest, sha256_file, write_manifest
+from .manifest import read_manifest, run_tap_paths, sha256_file, write_manifest
 from .model import KeyboardModel, ModelConfig
 from .teacher import cache_record, candidate_rows, load_teacher_cache, teacher_loss
 from .taps import load_layout, load_tap_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "configs" / "train.toml"
+TAP_CONFIG_COPY = "taps.toml"
+LAYOUT_COPY = "layout.toml"
 
 
 @dataclass(frozen=True)
@@ -894,6 +897,23 @@ def run(
             )
         run_dir.mkdir(parents=True, exist_ok=True)
 
+    source_tap_config_path = config.tap_config_path
+    source_layout_path = config.layout_path
+    if resume:
+        assert old_manifest is not None
+        tap_config_path, layout_path = run_tap_paths(old_manifest)
+        config = replace(
+            config, tap_config_path=tap_config_path, layout_path=layout_path
+        )
+    elif not dry_run:
+        tap_config_copy = run_dir / TAP_CONFIG_COPY
+        layout_copy = run_dir / LAYOUT_COPY
+        shutil.copyfile(config.tap_config_path, tap_config_copy)
+        shutil.copyfile(config.layout_path, layout_copy)
+        config = replace(
+            config, tap_config_path=tap_config_copy, layout_path=layout_copy
+        )
+
     tokenizer = load_tokenizer(config.tokenizer_path)
     if tokenizer.vocab_size != config.model.vocab_size:
         raise ValueError(
@@ -1171,8 +1191,10 @@ def run(
             },
             "taps": {
                 "config_path": str(config.tap_config_path),
+                "config_source_path": str(source_tap_config_path),
                 "config_sha256": sha256_file(config.tap_config_path),
                 "layout_path": str(config.layout_path),
+                "layout_source_path": str(source_layout_path),
                 "layout_sha256": sha256_file(config.layout_path),
                 "settings": tap_settings(tap_config),
             },
