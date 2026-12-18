@@ -1,14 +1,19 @@
 # How clean text becomes simulated taps on a phone keyboard.
 #
 # A level is chosen once per word, by weight; the weights sum to 1.  Scatter
-# is a Gaussian standard deviation in key widths, x and y separately, because
-# people miss sideways more than up and down.  Rates are per opportunity:
+# is a Gaussian standard deviation on the layout's grid of square keys, x and
+# y separately: scatter_x in key widths and scatter_y in key heights, the
+# units the phone feeds the model.  Rates are per opportunity:
 #   neighbour  per emitted tap, aimed at one of the key's neighbours
 #   drop       per letter
 #   double     per letter that was not dropped
 #   swap       per adjacent pair of different letters
-# A later ticket fits these numbers to the phone's typing log, so they are
-# plain numbers with nothing hard-coded in the simulator.
+# Fitted to the owner's HeliBoard typing log by keyboard_model.fit_taps on
+# 2026-12-17 (2,952 words, 11,555 taps; aggregate numbers only).  scatter_y is
+# in key heights, the unit the phone feeds the model (EnglishTapMapper divides
+# the offset by the key's height): fit_taps printed key widths at 1.428921
+# widths per height, so its values were divided by 1.428921.  Only 3 swaps
+# were seen, so every level uses the overall swap rate.
 
 seed = 20261211
 
@@ -20,28 +25,28 @@ k = 4
 temperature = 1.0
 
 [levels.clean]
-weight = 0.40
-scatter_x = 0.04
-scatter_y = 0.03
-neighbour = 0.0
-drop = 0.0
-double = 0.0
-swap = 0.0
+weight = 0.0794
+scatter_x = 0.1833
+scatter_y = 0.1913
+neighbour = 0.00001
+drop = 0.000002
+double = 0.000058
+swap = 0.000361
 
 [levels.normal]
-weight = 0.45
-scatter_x = 0.10
-scatter_y = 0.07
-neighbour = 0.02
-drop = 0.005
-double = 0.005
-swap = 0.005
+weight = 0.6545
+scatter_x = 0.2166
+scatter_y = 0.2245
+neighbour = 0.007522
+drop = 0.001323
+double = 0.002374
+swap = 0.000361
 
 [levels.sloppy]
-weight = 0.15
-scatter_x = 0.18
-scatter_y = 0.12
-neighbour = 0.06
-drop = 0.015
-double = 0.015
-swap = 0.015
+weight = 0.2661
+scatter_x = 0.2377
+scatter_y = 0.2546
+neighbour = 0.048967
+drop = 0.000001
+double = 0.000009
+swap = 0.000361

@@ -25,7 +25,8 @@ from keyboard_model.taps import (
 
 ROOT = Path(__file__).resolve().parents[1]
 LAYOUT_PATH = ROOT / "configs" / "layouts" / "qwerty.toml"
-CONFIG_PATH = ROOT / "configs" / "taps.toml"
+CONFIG_PATH = ROOT / "tests" / "data" / "taps-guessed.toml"
+SHIPPED_CONFIG_PATH = ROOT / "configs" / "taps.toml"
 
 
 @pytest.fixture(scope="module")
@@ -227,3 +228,10 @@ def test_apostrophes_must_sit_between_letters(layout, config):
     for word in ("'im", "im'", "i''m", "123", ""):
         with pytest.raises(ValueError):
             simulate_word(word, layout, clean, random.Random(1))
+
+
+def test_shipped_config_loads_with_weights_summing_to_one():
+    shipped = load_tap_config(SHIPPED_CONFIG_PATH)
+    assert math.isclose(
+        sum(level.weight for level in shipped.levels), 1.0, abs_tol=1e-9
+    )
