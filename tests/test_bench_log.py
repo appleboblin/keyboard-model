@@ -1091,6 +1091,106 @@ def test_undo_correction_count_ignores_case():
     }
 
 
+def test_three_strip_picks_lift_undo_block():
+    commits = [
+        bench_log.LogCommit(1, 1_000, "en-US", "teh", "teh", "", (), 0),
+        bench_log.LogCommit(2, 1_500, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(3, 1_600, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(4, 1_700, "en-US", "teh", "teh", "", (), 0),
+        bench_log.LogCommit(5, 1_800, "en-US", "teh", "THE", "", (), 0),
+        bench_log.LogCommit(6, 1_900, "en-US", "teh", "teh", "", (), 0),
+    ]
+    undos = [
+        bench_log.LogUndo(1, 1_100, "the", "teh"),
+        bench_log.LogUndo(2, 1_200, "the", "teh"),
+        bench_log.LogUndo(3, 1_300, "the", "teh"),
+    ]
+    assert bench_log.undo_restored_corrections(commits, undos) == {
+        1: frozenset(),
+        2: frozenset({"the"}),
+        3: frozenset({"the"}),
+        4: frozenset({"the"}),
+        5: frozenset(),
+        6: frozenset(),
+    }
+    assert bench_log.known_typed_words(commits, frozenset(), undos) == {
+        1: False,
+        2: True,
+        3: True,
+        4: True,
+        5: False,
+        6: False,
+    }
+
+
+def test_three_new_undos_block_again_after_strip_picks_lift():
+    commits = [
+        bench_log.LogCommit(1, 400, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(2, 500, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(3, 600, "en-US", "teh", "THE", "", (), 2),
+        bench_log.LogCommit(4, 700, "en-US", "teh", "teh", "", (), 0),
+        bench_log.LogCommit(5, 850, "en-US", "teh", "teh", "", (), 0),
+        bench_log.LogCommit(6, 950, "en-US", "teh", "teh", "", (), 0),
+        bench_log.LogCommit(7, 1_000, "en-US", "teh", "teh", "", (), 0),
+        bench_log.LogCommit(8, 1_050, "en-US", "teh", "teh", "", (), 0),
+    ]
+    undos = [
+        bench_log.LogUndo(1, 100, "the", "teh"),
+        bench_log.LogUndo(2, 200, "the", "teh"),
+        bench_log.LogUndo(3, 300, "the", "teh"),
+        bench_log.LogUndo(4, 800, "the", "teh"),
+        bench_log.LogUndo(5, 900, "the", "teh"),
+        bench_log.LogUndo(6, 1_000, "the", "teh"),
+    ]
+    assert bench_log.undo_restored_corrections(commits, undos) == {
+        1: frozenset({"the"}),
+        2: frozenset({"the"}),
+        3: frozenset(),
+        4: frozenset(),
+        5: frozenset(),
+        6: frozenset(),
+        7: frozenset({"the"}),
+        8: frozenset({"the"}),
+    }
+    assert bench_log.known_typed_words(commits, frozenset(), undos) == {
+        1: True,
+        2: True,
+        3: False,
+        4: False,
+        5: False,
+        6: False,
+        7: True,
+        8: True,
+    }
+
+
+def test_strip_picks_of_a_different_word_do_not_lift_a_block():
+    commits = [
+        bench_log.LogCommit(1, 400, "en-US", "teh", "tea", "", (), 1),
+        bench_log.LogCommit(2, 500, "en-US", "teh", "tea", "", (), 1),
+        bench_log.LogCommit(3, 600, "en-US", "teh", "tea", "", (), 1),
+        bench_log.LogCommit(4, 700, "en-US", "other", "the", "", (), 1),
+        bench_log.LogCommit(5, 800, "en-US", "other", "the", "", (), 1),
+        bench_log.LogCommit(6, 900, "en-US", "other", "the", "", (), 1),
+        bench_log.LogCommit(7, 1_000, "en-US", "teh", "teh", "", (), 0),
+        bench_log.LogCommit(8, 1_100, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(9, 1_200, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(10, 1_300, "en-US", "teh", "the", "", (), 1),
+        bench_log.LogCommit(11, 1_400, "en-US", "teh", "teh", "", (), 0),
+    ]
+    undos = [
+        bench_log.LogUndo(1, 100, "the", "teh"),
+        bench_log.LogUndo(2, 200, "the", "teh"),
+        bench_log.LogUndo(3, 300, "the", "teh"),
+    ]
+    corrections = bench_log.undo_restored_corrections(commits, undos)
+    assert corrections[7] == frozenset({"the"})
+    assert corrections[8] == frozenset({"the"})
+    assert corrections[9] == frozenset({"the"})
+    assert corrections[10] == frozenset()
+    assert corrections[11] == frozenset()
+
+
 def test_undo_known_word_blocks_only_the_undone_correction(tmp_path, monkeypatch):
     path = make_log(
         tmp_path / "typing_log.db",
