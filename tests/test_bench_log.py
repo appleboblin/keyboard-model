@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import struct
 import subprocess
@@ -1716,3 +1717,241 @@ def test_next_words_leave_out_non_word_right_words(tmp_path, monkeypatch):
     report = bench_log.format_report(result)
     assert "Right word in model top 3: 1/1 (100.0%)" in report
     assert "Left out (right word is not a word): 2" in report
+
+
+def _agreement_scorer(data_by_context):
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            if not taps:
+                return []
+            words, _scores, _typed_score = data_by_context[context_before]
+            return words
+
+        def guesses_with_scores(self, context_before, taps, typed_text):
+            words, scores, typed_score = data_by_context[context_before]
+            return list(words), list(scores), typed_score
+
+        def close(self):
+            pass
+
+    return FakeScorer
+
+
+def test_agreement_veto_keeps_agreed_correction_and_vetoes_disagreed(
+    tmp_path, monkeypatch
+):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Model agrees with HeliBoard: keep the correction.
+            (1_000, "en-US", "helo", "hello", "a ", ["helo", "hello"], 0),
+            # Model disagrees, and the undo says the typed word was right:
+            # veto changes the correction to the typed word.
+            (2_000, "en-US", "teh", "the", "b ", ["teh", "the"], 0),
+            # No autocorrection: unchanged, even when the model disagrees and
+            # rates the typed word close.
+            (3_000, "en-US", "store", "store", "c ", ["store"], -1),
+        ],
+        letters=[
+            *word_letters(900, "helo"),
+            *word_letters(1_900, "teh"),
+            *word_letters(2_900, "store"),
+        ],
+        autocorrections=[
+            (1_050, "helo", "hello"),
+            (2_050, "teh", "the"),
+        ],
+        undos=[(2_150, "the", "teh")],
+    )
+    data_by_context = {
+        "a ": (["hello", "help"], [-2.0, -3.0], -5.0),
+        "b ": (["tea", "ten"], [-2.0, -3.0], -2.0),
+        "c ": (["story", "store"], [-1.0, -2.0], -1.0),
+    }
+    monkeypatch.setattr(bench_log, "ModelScorer", _agreement_scorer(data_by_context))
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    result = bench_log.run_bench(path, model, agreement=True)
+    agreement = result.tally.agreement
+    assert agreement is not None
+    assert (
+        agreement.heliboard.words,
+        agreement.heliboard.right,
+        agreement.heliboard.fixes,
+        agreement.heliboard.breaks,
+    ) == (3, 2, 0, 0)
+    assert (
+        agreement.veto.words,
+        agreement.veto.right,
+        agreement.veto.fixes,
+        agreement.veto.breaks,
+    ) == (3, 3, 1, 0)
+    assert (
+        agreement.veto.vetoed,
+        agreement.veto.vetoed_right,
+        agreement.veto.vetoed_wrong,
+    ) == (1, 0, 1)
+    assert (
+        agreement.veto_typed_close.words,
+        agreement.veto_typed_close.right,
+        agreement.veto_typed_close.fixes,
+        agreement.veto_typed_close.breaks,
+    ) == (3, 3, 1, 0)
+    assert (
+        agreement.veto_typed_close.vetoed,
+        agreement.veto_typed_close.vetoed_right,
+        agreement.veto_typed_close.vetoed_wrong,
+    ) == (1, 0, 1)
+
+    report = bench_log.format_report(result)
+    assert "Agreement with HeliBoard's space (HeliBoard-scored words):" in report
+    assert "HeliBoard autocorrections vetoed:" in report
+    assert "veto: 1 (0 right, 1 wrong)" in report
+    assert "veto + typed close: 1 (0 right, 1 wrong)" in report
+    agreement_section = report.split(
+        "Agreement with HeliBoard's space (HeliBoard-scored words):", 1
+    )[1].split("HeliBoard autocorrections vetoed:", 1)[0]
+    heliboard_line = next(
+        line
+        for line in agreement_section.splitlines()
+        if line.startswith("HeliBoard's space")
+    )
+    assert heliboard_line.split() == [
+        "HeliBoard's",
+        "space",
+        "3",
+        "2/3",
+        "(66.7%)",
+        "0",
+        "0",
+    ]
+    veto_line = next(
+        line
+        for line in agreement_section.splitlines()
+        if line.startswith("veto ") and not line.startswith("veto +")
+    )
+    assert veto_line.split() == ["veto", "3", "3/3", "(100.0%)", "1", "0"]
+
+    without = bench_log.run_bench(path, model)
+    assert without.tally.agreement is None
+    report_without = bench_log.format_report(without)
+    assert "Agreement with HeliBoard's space" not in report_without
+    assert "HeliBoard autocorrections vetoed" not in report_without
+
+
+def test_agreement_typed_close_keeps_the_typed_word_at_half_of_top(
+    tmp_path, monkeypatch
+):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Model agrees with HeliBoard's "hello", but "helo" is well above
+            # half its probability: typed close keeps the typed word.
+            (1_000, "en-US", "helo", "hello", "a ", ["helo", "hello"], 0),
+            # Boundary: typed word exactly log(2.5) below top is close.
+            (2_000, "en-US", "teh", "the", "b ", ["teh", "the"], 0),
+            # Far below 1/2.5 of top: typed close does not veto the correction.
+            (3_000, "en-US", "wrold", "world", "c ", ["wrold", "world"], 0),
+        ],
+        letters=[
+            *word_letters(900, "helo"),
+            *word_letters(1_900, "teh"),
+            *word_letters(2_900, "wrold"),
+        ],
+        autocorrections=[
+            (1_050, "helo", "hello"),
+            (2_050, "teh", "the"),
+            (3_050, "wrold", "world"),
+        ],
+        undos=[
+            (1_500, "hello", "helo"),
+            (2_500, "the", "teh"),
+        ],
+    )
+    data_by_context = {
+        "a ": (["hello", "help"], [-2.0, -3.0], -2.5),
+        "b ": (
+            ["the", "tea"],
+            [-2.0, -3.0],
+            -2.0 - math.log(2.5) + 1e-9,
+        ),
+        "c ": (["world", "word"], [-1.0, -2.0], -2.0),
+    }
+    monkeypatch.setattr(bench_log, "ModelScorer", _agreement_scorer(data_by_context))
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    result = bench_log.run_bench(path, model, agreement=True)
+    agreement = result.tally.agreement
+    assert agreement is not None
+    assert (agreement.heliboard.right, agreement.veto.right) == (1, 1)
+    assert (
+        agreement.veto_typed_close.right,
+        agreement.veto_typed_close.fixes,
+        agreement.veto_typed_close.breaks,
+    ) == (3, 2, 0)
+    assert (
+        agreement.veto.vetoed,
+        agreement.veto.vetoed_right,
+        agreement.veto.vetoed_wrong,
+    ) == (0, 0, 0)
+    assert (
+        agreement.veto_typed_close.vetoed,
+        agreement.veto_typed_close.vetoed_right,
+        agreement.veto_typed_close.vetoed_wrong,
+    ) == (2, 0, 2)
+    assert not bench_log.typed_word_close(
+        -2.0, -2.0 - math.log(2.5) - 1e-9
+    )
+
+
+def test_agreement_ignores_case_and_keeps_non_autocorrected_commits(
+    tmp_path, monkeypatch
+):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Correction "The" and model top "the" agree ignoring case.
+            (1_000, "en-US", "teh", "The", "a ", ["teh", "The"], 0),
+            # No autocorrection: typed word stays as committed.
+            (2_000, "en-US", "Store", "Store", "b ", ["Store"], -1),
+        ],
+        letters=[
+            *word_letters(900, "teh"),
+            *word_letters(1_900, "Store"),
+        ],
+        autocorrections=[(1_050, "teh", "The")],
+    )
+    data_by_context = {
+        "a ": (["the", "tea"], [-1.0, -2.0], -5.0),
+        "b ": (["STORY", "Store"], [-1.0, -2.0], -1.0),
+    }
+    monkeypatch.setattr(bench_log, "ModelScorer", _agreement_scorer(data_by_context))
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    result = bench_log.run_bench(path, model, agreement=True)
+    agreement = result.tally.agreement
+    assert agreement is not None
+    assert (agreement.heliboard.words, agreement.heliboard.right) == (2, 2)
+    assert (agreement.veto.words, agreement.veto.right) == (2, 2)
+    assert (
+        agreement.veto_typed_close.words,
+        agreement.veto_typed_close.right,
+    ) == (2, 2)
+    assert (
+        agreement.veto.vetoed,
+        agreement.veto_typed_close.vetoed,
+    ) == (0, 0)
+    args = bench_log.parse_args(
+        ["log.db", "--model", "m.gguf", "--agreement"]
+    )
+    assert args.agreement is True
+    assert bench_log.parse_args(["log.db", "--model", "m.gguf"]).agreement is False

@@ -363,6 +363,49 @@ def test_bench_log_scores_a_synthetic_log_through_the_q6_k_gguf(
         )
 
 
+def test_bench_log_agreement_scores_the_typed_word_through_the_gguf(
+    exported, loaded, tmp_path, capsys
+):
+    from keyboard_model import bench_log
+    from test_bench_log import make_log, word_letters
+
+    run, _ = exported
+    gguf = run / "gguf" / "model-q6_k.gguf"
+    with bench_log.ModelScorer(
+        gguf, loaded.layout, loaded.tap_config, threads=1
+    ) as scorer:
+        words, scores, typed_score = scorer.guesses_with_scores(
+            "I saw ", (), "hello"
+        )
+        assert words and len(words) == len(scores)
+        assert scores == sorted(scores, reverse=True)
+        assert typed_score is not None
+        assert np.isfinite(typed_score)
+    database = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "helo", "hello", "I saw ", ["helo", "hello"], -1),
+        ],
+        letters=word_letters(500, "helo"),
+        autocorrections=[(1_050, "helo", "hello")],
+    )
+    assert bench_log.main(
+        [
+            str(database),
+            "--model",
+            str(gguf),
+            "--threads",
+            "1",
+            "--agreement",
+        ]
+    ) == 0
+    out = capsys.readouterr().out
+    assert "Agreement with HeliBoard's space (HeliBoard-scored words):" in out
+    assert "HeliBoard autocorrections vetoed:" in out
+    for private in ("helo", "hello", "I saw"):
+        assert private not in out
+
+
 def test_llama_search_adds_the_exact_tap_bonus(loaded, runner, exported):
     run, _ = exported
     search = LlamaWordSearch(

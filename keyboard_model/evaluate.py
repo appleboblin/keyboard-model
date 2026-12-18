@@ -144,6 +144,10 @@ class WordSearch:
             raise ValueError("exact_tap_bonus must be finite and not negative")
         self.exact_tap_bonus = float(exact_tap_bonus)
         self.max_word_tokens = int(max_word_tokens)
+        self._vocab_size = int(vocab)
+        self._piece_surface_maps: tuple[
+            dict[str, list[int]], dict[str, list[int]]
+        ] | None = None
         self._letter_by_token = {
             int(token): chr(ord("a") + index)
             for index, token in enumerate(tokenizer.letter_token_ids)
@@ -298,9 +302,9 @@ class WordSearch:
         words = sorted(done, key=score, reverse=True)[:top]
         return [(word, float(score(word))) for word in words]
 
-    def _exact_word_ids(self, exact: str) -> list[int] | None:
-        """The exact-tap word's token ids when the search could generate it."""
-        ids = [int(value) for value in self.tokenizer.encode(exact)]
+    def _word_ids(self, word: str) -> list[int] | None:
+        """The word's token ids when the search could generate it as a word."""
+        ids = [int(value) for value in self.tokenizer.encode(word)]
         if not ids or len(ids) > self.max_word_tokens:
             return None
         if not bool(self.start_mask[ids[0]]):
@@ -308,6 +312,129 @@ class WordSearch:
         if not all(bool(self.continue_mask[token]) for token in ids[1:]):
             return None
         return ids
+
+    def _exact_word_ids(self, exact: str) -> list[int] | None:
+        """The exact-tap word's token ids when the search could generate it."""
+        return self._word_ids(exact)
+
+    def _piece_surfaces(
+        self,
+    ) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+        """Allowed pieces by the text they add to a word.
+
+        Start pieces have their ``▁`` marker removed, and continue pieces keep
+        their own text.  Built once on first use because most searches do not
+        score a word outside the beam.
+        """
+        if self._piece_surface_maps is not None:
+            return self._piece_surface_maps
+        processor = self.tokenizer.processor
+        starts: dict[str, list[int]] = {}
+        continues: dict[str, list[int]] = {}
+        limit = min(self._vocab_size, processor.get_piece_size())
+        start_mask = self.start_mask.detach().cpu().tolist()
+        continue_mask = self.continue_mask.detach().cpu().tolist()
+        for token_id in range(limit):
+            if token_id == self.tokenizer.eos_id:
+                continue
+            if not start_mask[token_id] and not continue_mask[token_id]:
+                continue
+            surface = self.tokenizer.decode([token_id]).strip()
+            if not surface or " " in surface:
+                continue
+            if start_mask[token_id]:
+                starts.setdefault(surface, []).append(token_id)
+            else:
+                continues.setdefault(surface, []).append(token_id)
+        self._piece_surface_maps = (starts, continues)
+        return self._piece_surface_maps
+
+    def _best_spelling_ids(
+        self, prompt: Prompt, target: str
+    ) -> list[int] | None:
+        """The highest-scoring allowed pieces that spell ``target`` exactly.
+
+        A beam over only the tokenisations that spell the target, at the
+        caller's beam width, so a word the search finds gets the same score
+        whether it was finished by the beam or scored through here.
+        """
+        if not target:
+            return None
+        starts, continues = self._piece_surfaces()
+        # (pieces, target position reached, cumulative log-probability)
+        live: list[tuple[list[int], int, float]] = [([], 0, 0.0)]
+        finished: tuple[float, list[int]] | None = None
+        for _step in range(self.max_tokens):
+            if not live:
+                break
+            logprobs = self._last_logprobs(
+                [prompt] * len(live), [pieces for pieces, _, _ in live]
+            )
+            grown: list[tuple[float, list[int], int]] = []
+            for row, (pieces, position, score) in enumerate(live):
+                if position == len(target):
+                    if self.tokenizer.decode(pieces).strip() != target:
+                        continue
+                    value = float(logprobs[row, self.tokenizer.eos_id])
+                    if math.isfinite(value):
+                        candidate = (score + value, pieces)
+                        if finished is None or candidate[0] > finished[0]:
+                            finished = candidate
+                    continue
+                if len(pieces) >= self.max_word_tokens:
+                    continue
+                remaining = target[position:]
+                table = starts if position == 0 else continues
+                for length in range(1, len(remaining) + 1):
+                    token_ids = table.get(remaining[:length])
+                    if not token_ids:
+                        continue
+                    for token_id in token_ids:
+                        value = float(logprobs[row, token_id])
+                        if math.isfinite(value):
+                            grown.append(
+                                (
+                                    score + value,
+                                    pieces + [token_id],
+                                    position + length,
+                                )
+                            )
+            grown.sort(key=lambda option: option[0], reverse=True)
+            live = [
+                (pieces, position, score)
+                for score, pieces, position in grown[: self.beam]
+            ]
+        return None if finished is None else finished[1]
+
+    def score_word(self, prompt: Prompt, word: str) -> float | None:
+        """The model's log-probability of ``word`` as a whole word.
+
+        Scores the typed word the way the beam would find it: the best of its
+        lowercase and as-typed forms, and the best tokenisation of each the
+        search can produce within the piece cap, matching the beam's scale.
+        Returns None when neither form can be spelled (over the piece cap, or
+        a piece the start/continue masks reject).  The exact-tap bonus applies
+        when ``word`` is the word spelled by the taps, matching the search's
+        ranking.
+        """
+        spellings = [word]
+        if word.lower() != word:
+            spellings.append(word.lower())
+        best: float | None = None
+        for spelling in spellings:
+            ids = self._best_spelling_ids(prompt, spelling)
+            if ids is None:
+                continue
+            score = float(self._word_logprob(prompt, ids))
+            if best is None or score > best:
+                best = score
+        if best is None:
+            return None
+        if self.exact_tap_bonus:
+            exact = self._exact_tap_word(prompt)
+            if exact is not None and word.lower() == exact:
+                best += self.exact_tap_bonus
+        return best
 
     @torch.no_grad()
     def _word_logprob(self, prompt: Prompt, word: Sequence[int]) -> float:
