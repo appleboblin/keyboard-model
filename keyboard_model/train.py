@@ -19,13 +19,14 @@ import multiprocessing
 import os
 import queue
 import random
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import traceback
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -42,13 +43,39 @@ from .data import (
     load_or_build_examples,
     load_tokenizer,
 )
-from .manifest import read_manifest, sha256_file, write_manifest
+from .manifest import read_manifest, run_tap_paths, sha256_file, write_manifest
 from .model import KeyboardModel, ModelConfig
 from .teacher import cache_record, candidate_rows, load_teacher_cache, teacher_loss
 from .taps import load_layout, load_tap_config
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CONFIG = ROOT / "configs" / "train.toml"
+TAP_CONFIG_COPY = "taps.toml"
+LAYOUT_COPY = "layout.toml"
+
+
+def _write_run_copies(pairs: Sequence[tuple[Path, Path]]) -> None:
+    """Copy startup files into a new run directory, all or nothing.
+
+    Each copy lands through a temporary file and a rename, so a failed start
+    leaves neither a partial copy nor a run directory that blocks a retry.
+    """
+    prepared: list[tuple[Path, Path]] = []
+    placed: list[Path] = []
+    try:
+        for source, destination in pairs:
+            temporary = destination.with_name(f".{destination.name}.tmp")
+            prepared.append((temporary, destination))
+            shutil.copyfile(source, temporary)
+        for temporary, destination in prepared:
+            os.replace(temporary, destination)
+            placed.append(destination)
+    except BaseException:
+        for temporary, _destination in prepared:
+            temporary.unlink(missing_ok=True)
+        for destination in placed:
+            destination.unlink(missing_ok=True)
+        raise
 
 
 @dataclass(frozen=True)
@@ -711,12 +738,25 @@ def check_can_resume(
         )
     saved = payload.get("resume_key") or {}
     current = resume_key(config)
-    if saved != current:
-        differing = sorted(
-            key
-            for key in set(current) | set(saved)
-            if saved.get(key) != current.get(key)
-        )
+    differing = sorted(
+        key
+        for key in set(current) | set(saved)
+        if saved.get(key) != current.get(key)
+    )
+    # A moved or copied run has the same tap copies under a new directory;
+    # their hashes, not their directory, are what decide the training data.
+    for path_key in ("tap_config_path", "layout_path"):
+        if path_key not in differing:
+            continue
+        sha_key = path_key.replace("_path", "_sha256")
+        if (
+            saved.get(path_key)
+            and current.get(path_key)
+            and saved.get(sha_key) is not None
+            and saved.get(sha_key) == current.get(sha_key)
+        ):
+            differing.remove(path_key)
+    if differing:
         raise ValueError(
             "the checkpoint was trained with different settings: "
             + ", ".join(differing)
@@ -894,6 +934,15 @@ def run(
             )
         run_dir.mkdir(parents=True, exist_ok=True)
 
+    source_tap_config_path = Path(config.tap_config_path).resolve()
+    source_layout_path = Path(config.layout_path).resolve()
+    if resume:
+        assert old_manifest is not None
+        tap_config_path, layout_path = run_tap_paths(old_manifest, run_dir)
+        config = replace(
+            config, tap_config_path=tap_config_path, layout_path=layout_path
+        )
+
     tokenizer = load_tokenizer(config.tokenizer_path)
     if tokenizer.vocab_size != config.model.vocab_size:
         raise ValueError(
@@ -1058,6 +1107,18 @@ def run(
             model.load_state_dict(payload["model"])
             optimizer.load_state_dict(payload["optimizer"])
         model.train()
+        if not resume:
+            tap_config_copy = run_dir / TAP_CONFIG_COPY
+            layout_copy = run_dir / LAYOUT_COPY
+            _write_run_copies(
+                (
+                    (source_tap_config_path, tap_config_copy),
+                    (source_layout_path, layout_copy),
+                )
+            )
+            config = replace(
+                config, tap_config_path=tap_config_copy, layout_path=layout_copy
+            )
     except BaseException:
         prefetcher.close(check=False)
         raise
@@ -1132,8 +1193,8 @@ def run(
                 "resolved": {
                     "data_path": str(config.data_path),
                     "tokenizer_path": str(config.tokenizer_path),
-                    "tap_config_path": str(config.tap_config_path),
-                    "layout_path": str(config.layout_path),
+                    "tap_config_path": TAP_CONFIG_COPY,
+                    "layout_path": LAYOUT_COPY,
                     "typed_share": config.typed_share,
                     "context_tokens": config.context_tokens,
                     "max_taps": config.max_taps,
@@ -1170,9 +1231,11 @@ def run(
                 "letter_token_ids": list(tokenizer.letter_token_ids),
             },
             "taps": {
-                "config_path": str(config.tap_config_path),
+                "config_path": TAP_CONFIG_COPY,
+                "config_source_path": str(source_tap_config_path),
                 "config_sha256": sha256_file(config.tap_config_path),
-                "layout_path": str(config.layout_path),
+                "layout_path": LAYOUT_COPY,
+                "layout_source_path": str(source_layout_path),
                 "layout_sha256": sha256_file(config.layout_path),
                 "settings": tap_settings(tap_config),
             },

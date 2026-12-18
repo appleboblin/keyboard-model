@@ -61,7 +61,7 @@ from .data import (
     load_or_build_examples,
     load_tokenizer,
 )
-from .manifest import sha256_file
+from .manifest import run_tap_paths, sha256_file
 from .model import KeyboardModel
 from .predict import load_model
 from .taps import Layout, TapConfig, load_layout, load_tap_config, simulate_word
@@ -907,31 +907,31 @@ class LoadedRun:
     hash_dir: Path | None = None
 
 
-def _check_files_unchanged(manifest: dict[str, Any]) -> None:
+def _check_files_unchanged(manifest: dict[str, Any], run_dir: str | Path) -> None:
     """The split and the taps are rebuilt from files on disk; if any changed
     since training, the held-out words or the taps would silently differ."""
     resolved = manifest["config"]["resolved"]
     recorded = {
         "tokenizer": (Path(resolved["tokenizer_path"]) / "tokenizer.model", manifest["tokenizer"]["model_sha256"]),
-        "tap config": (Path(resolved["tap_config_path"]), manifest["taps"]["config_sha256"]),
-        "layout": (Path(resolved["layout_path"]), manifest["taps"]["layout_sha256"]),
         "data": (Path(resolved["data_path"]) / "manifest.json", manifest["data"]["data"]["manifest_sha256"]),
     }
     changed = [name for name, (path, sha) in recorded.items() if sha256_file(path) != sha]
     if changed:
         raise RuntimeError(f"changed since the run trained: {', '.join(changed)}")
+    run_tap_paths(manifest, run_dir)
 
 
 def load_run(run: Path, checkpoint: Path | None = None, device: str = "cpu") -> LoadedRun:
     """A checkpoint with the tokenizer, taps and held-out split it trained with."""
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
-    _check_files_unchanged(manifest)
+    _check_files_unchanged(manifest, run)
     checkpoint = checkpoint or run / "final.pt"
     model, _ = load_model(checkpoint, device)
     resolved = manifest["config"]["resolved"]
     tokenizer = load_tokenizer(resolved["tokenizer_path"])
-    layout = load_layout(resolved["layout_path"])
-    tap_config = load_tap_config(resolved["tap_config_path"])
+    tap_config_path, layout_path = run_tap_paths(manifest, run)
+    layout = load_layout(layout_path)
+    tap_config = load_tap_config(tap_config_path)
     # Rebuilding with the run's own settings and seed gives the same split, so
     # the validation words are ones the model never trained on.  Runs trained
     # before the split moved to text hashes have no ``split_rule``; they held

@@ -18,6 +18,7 @@ from typing import Any
 import torch
 
 from .data import TokenizerInfo, blend_tap_tokens, load_tokenizer
+from .manifest import run_tap_paths
 from .model import KeyboardModel, ModelConfig
 from .taps import (
     Layout,
@@ -279,6 +280,7 @@ def sample(
     """Five next-word and five typo examples from one run."""
     run_dir = Path(run_dir)
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+    tap_config_path, layout_path = run_tap_paths(manifest, run_dir)
     if checkpoint is None:
         checkpoint = (
             run_dir / "final.pt" if (run_dir / "final.pt").is_file() else run_dir / "latest.pt"
@@ -286,8 +288,8 @@ def sample(
     model, _payload = load_model(checkpoint, device=device)
     tokenizer_path = manifest["tokenizer"]["path"]
     tokenizer = load_tokenizer(tokenizer_path)
-    tap_config = load_tap_config(manifest["taps"]["config_path"])
-    layout = load_layout(manifest["taps"]["layout_path"])
+    tap_config = load_tap_config(tap_config_path)
+    layout = load_layout(layout_path)
     resolved = manifest["config"]["resolved"]
     context_tokens = int(resolved["context_tokens"])
     max_taps = int(resolved["max_taps"])

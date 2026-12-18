@@ -64,7 +64,7 @@ from .llama_backend import (
     llama_backend_name,
     load_letter_embeddings,
 )
-from .manifest import sha256_file
+from .manifest import run_tap_paths, sha256_file
 from .taps import (
     Layout,
     Tap,
@@ -568,13 +568,16 @@ def _load_golden_run(
     run: Path, log: Callable[[str], None]
 ) -> tuple[TokenizerInfo, Examples, Layout, TapConfig, int, Path, str]:
     manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
-    _check_files_unchanged(manifest)
+    _check_files_unchanged(manifest, run)
     resolved = manifest["config"]["resolved"]
     tokenizer = load_tokenizer(resolved["tokenizer_path"])
-    layout_path = Path(resolved["layout_path"])
+    tap_config_path, layout_path = run_tap_paths(manifest, run)
     layout = load_layout(layout_path)
-    layout_repo_path = _layout_repo_path(layout_path, manifest)
-    tap_config = load_tap_config(resolved["tap_config_path"])
+    layout_source_path = Path(
+        manifest["taps"].get("layout_source_path", layout_path)
+    )
+    layout_repo_path = _layout_repo_path(layout_source_path, manifest)
+    tap_config = load_tap_config(tap_config_path)
     split_rule = manifest["data"].get("split_rule", "doc-index")
     examples = load_or_build_examples(
         Path(resolved["data_path"]),
