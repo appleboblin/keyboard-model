@@ -1191,6 +1191,59 @@ def test_strip_picks_of_a_different_word_do_not_lift_a_block():
     assert corrections[11] == frozenset()
 
 
+def test_autocorrected_commits_do_not_count_as_strip_picks(tmp_path, monkeypatch):
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            # Three autocorrections of the blocked correction are not picks.
+            (1_000, "en-US", "teh", "the", "a ", ["teh", "the"], 1),
+            (2_000, "en-US", "teh", "the", "b ", ["teh", "the"], 1),
+            (3_000, "en-US", "teh", "the", "c ", ["teh", "the"], 1),
+            # The block is still active here.
+            (4_000, "en-US", "teh", "teh", "d ", ["teh"], 0),
+            # Three hand picks from the strip lift the block on the third one.
+            (5_000, "en-US", "teh", "the", "e ", ["teh", "the"], 1),
+            (6_000, "en-US", "teh", "the", "f ", ["teh", "the"], 1),
+            (7_000, "en-US", "teh", "the", "g ", ["teh", "the"], 1),
+            (8_000, "en-US", "teh", "teh", "h ", ["teh"], 0),
+        ],
+        letters=[
+            row
+            for time_ms in (1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 7_000, 8_000)
+            for row in word_letters(time_ms - 100, "teh")
+        ],
+        autocorrections=[
+            (1_050, "teh", "the"),
+            (2_050, "teh", "the"),
+            (3_050, "teh", "the"),
+        ],
+        undos=[(100, "the", "teh"), (200, "the", "teh"), (300, "the", "teh")],
+    )
+    raw_guesses = ["the", "tea"]
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            return raw_guesses
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+    dictionary = make_dictionary(tmp_path / "tiny.dict", ["zzz"])
+
+    result = bench_log.run_bench(path, model, dictionary_path=dictionary)
+    known = result.tally.known_groups[bench_log.GROUP_KNOWN]
+    unknown = result.tally.known_groups[bench_log.GROUP_UNKNOWN]
+    assert (known.words, known.model_top1, known.model_top3) == (6, 1, 6)
+    assert (unknown.words, unknown.model_top1, unknown.model_top3) == (2, 1, 1)
+
+
 def test_undo_known_word_blocks_only_the_undone_correction(tmp_path, monkeypatch):
     path = make_log(
         tmp_path / "typing_log.db",
