@@ -1275,7 +1275,8 @@ class ModelScorer:
         """Top words with beam log-scores, and the typed word's log-score.
 
         The typed word's beam score is used when it is among the top words;
-        otherwise the existing word-scoring path scores it as a whole word.
+        otherwise ``score_word`` scores it on the beam's scale: the best of
+        its lowercase and as-typed forms and the best tokenisation of each.
         """
         prompt = self._prompt(context_before, taps)
         entries = self.search.words_with_scores([prompt], top=3)[0]
@@ -1929,7 +1930,8 @@ def format_report(result: BenchResult) -> str:
             "equals it (ignoring case), and otherwise keeps the typed word; "
             "veto + typed close also keeps the typed word when its "
             "probability is at least 1/2.5 of the top word's (using its beam "
-            "score when it is in the top 3, otherwise the word-scoring path, "
+            "score when it is in the top 3, otherwise scoring the best of its "
+            "lowercase and as-typed forms and the search's tokenisations, "
             "with the exact-tap bonus when it is the tapped word). Commits "
             "without an autocorrection are unchanged. Vetoed autocorrections "
             "right/wrong say whether the HeliBoard correction matched the "

@@ -716,6 +716,36 @@ def test_word_score_uses_search_masks_and_exact_tap_bonus(loaded, monkeypatch):
     assert search.score_word(prompt, "x" * 40) is None
 
 
+def test_word_score_scores_the_best_of_lowercase_and_as_typed(loaded):
+    tokenizer, examples = loaded.tokenizer, loaded.examples
+    search = WordSearch(loaded.model, tokenizer, torch.device("cpu"))
+    prompt = make_prompt(tokenizer, examples.context(136))
+    entries = dict(search.words_with_scores([prompt], top=3)[0])
+    assert search.score_word(prompt, "Pa") == pytest.approx(
+        search.score_word(prompt, "pa"), abs=1e-4
+    )
+    assert search.score_word(prompt, "Pa") == pytest.approx(entries["pa"], abs=1e-4)
+
+
+def test_word_score_matches_the_beams_best_tokenisation(loaded):
+    tokenizer, examples = loaded.tokenizer, loaded.examples
+    search = WordSearch(loaded.model, tokenizer, torch.device("cpu"))
+    prompt = make_prompt(tokenizer, examples.context(136))
+    entries = search.words_with_scores([prompt], top=10)[0]
+    beam_scores = dict(entries)
+    # The small tokenizer encodes "pas" as ▁p + as, while the beam finds
+    # ▁pa + s, which is several times more likely.
+    assert tokenizer.pieces("pas")[0] != [
+        tokenizer.processor.piece_to_id("▁pa"),
+        tokenizer.processor.piece_to_id("s"),
+    ]
+    assert search.score_word(prompt, "pas") == pytest.approx(
+        beam_scores["pas"], abs=1e-4
+    )
+    for word, score in search.words_with_scores([prompt], top=3)[0]:
+        assert search.score_word(prompt, word) == pytest.approx(score, abs=1e-4)
+
+
 def test_exact_tap_bonus_must_be_nonnegative_and_finite(loaded):
     for value in (-0.1, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="exact_tap_bonus"):
