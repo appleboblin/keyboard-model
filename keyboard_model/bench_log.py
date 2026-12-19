@@ -2,10 +2,10 @@
 
 The input is the SQLite database exported by HeliBoard's opt-in typing log.
 The log interface lives in `helium314.keyboard.latin.typinglog` (`TypingLog.kt`
-and `SqliteTypingLog.kt`); its commits, letters, autocorrections and undos are
-linked only by time.  A commit's taps are the last letter rows before it that
-spell its typed word, and its right word is its committed word unless an undo
-restored the word that was typed.
+and `SqliteTypingLog.kt`); its commits, letters, autocorrections, deletes and
+undos are linked only by time.  A commit's taps are the last letter rows before
+it that spell its typed word, after replaying composing deletes, and its right
+word is its committed word unless an undo restored the word that was typed.
 
 This script reads the log only and prints counts and percentages.  Nothing
 from the log is printed or quoted: the real log and any `--examples FILE`
@@ -142,6 +142,14 @@ class LogLetter:
 
 
 @dataclass(frozen=True)
+class LogDelete:
+    id: int
+    time_ms: int
+    count: int
+    kind: str
+
+
+@dataclass(frozen=True)
 class LogCommit:
     id: int
     time_ms: int
@@ -176,7 +184,9 @@ class LogData:
     letters: tuple[LogLetter, ...]
     undos: tuple[LogUndo, ...]
     autocorrections: tuple[LogAutocorrect, ...]
+    deletes: tuple[LogDelete, ...] = ()
     has_predicted_column: bool = False
+    has_deletes_table: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,6 +195,7 @@ class SkipCounts:
     english_no_taps: int = 0
     taps_mismatch: int = 0
     uncommitted_letter_rows: int = 0
+    non_composing_deletes: int = 0
 
 
 @dataclass(frozen=True)
@@ -199,6 +210,9 @@ class Case:
     known: bool = False
     undo_corrections: frozenset[str] = frozenset()
     heliboard_autocorrected: bool = False
+    recovered: bool = False
+    deleted_taps: tuple[Tap, ...] = ()
+    deleted_typed_text: str = ""
 
 
 def is_english(language: str) -> bool:
@@ -366,6 +380,36 @@ def load_log(path: str | Path) -> LogData:
             if "no such table: autocorrections" not in str(error):
                 raise
             autocorrections = []
+        try:
+            delete_rows = connection.execute(
+                'SELECT id, time_ms, "count", kind FROM deletes '
+                "ORDER BY time_ms, id"
+            )
+            deletes = []
+            for row in delete_rows:
+                delete_id = _row_id(row[0], "deletes")
+                count = _int_field(row[2], "deletes", delete_id, "count")
+                if count < 0:
+                    raise ValueError(
+                        f"deletes id {delete_id} column count: expected a "
+                        "nonnegative integer"
+                    )
+                deletes.append(
+                    LogDelete(
+                        id=delete_id,
+                        time_ms=_int_field(
+                            row[1], "deletes", delete_id, "time_ms"
+                        ),
+                        count=count,
+                        kind=_text(row[3]),
+                    )
+                )
+            has_deletes_table = True
+        except sqlite3.OperationalError as error:
+            if "no such table: deletes" not in str(error):
+                raise
+            deletes = []
+            has_deletes_table = False
     finally:
         connection.close()
     return LogData(
@@ -373,7 +417,9 @@ def load_log(path: str | Path) -> LogData:
         tuple(letters),
         tuple(undos),
         tuple(autocorrections),
+        deletes=tuple(deletes),
         has_predicted_column=has_predicted_column,
+        has_deletes_table=has_deletes_table,
     )
 
 
@@ -663,6 +709,78 @@ def assign_letters(
     return assigned, len(ordered_letters) - cursor
 
 
+def assign_deletes(
+    commits: Sequence[LogCommit], deletes: Sequence[LogDelete]
+) -> dict[int, tuple[LogDelete, ...]]:
+    """Give each commit the delete rows since the previous commit."""
+    ordered_commits = sorted(commits, key=lambda item: (item.time_ms, item.id))
+    ordered_deletes = sorted(deletes, key=lambda item: (item.time_ms, item.id))
+    assigned: dict[int, tuple[LogDelete, ...]] = {}
+    cursor = 0
+    for commit in ordered_commits:
+        current = []
+        while (
+            cursor < len(ordered_deletes)
+            and ordered_deletes[cursor].time_ms <= commit.time_ms
+        ):
+            current.append(ordered_deletes[cursor])
+            cursor += 1
+        assigned[commit.id] = tuple(current)
+    return assigned
+
+
+@dataclass(frozen=True)
+class ReplayedRun:
+    """A commit's letter rows after replaying its composing deletes."""
+
+    rows: tuple[LogLetter, ...]
+    first_delete_rows: tuple[LogLetter, ...] | None = None
+    blocking_delete_kind: str | None = None
+
+
+def replay_run(
+    letters: Sequence[LogLetter], deletes: Sequence[LogDelete]
+) -> ReplayedRun:
+    """Replay letters and composing deletes in time order.
+
+    A composing delete of count n drops up to the last n letter rows.  Any
+    other delete except zhuyin marks the run blocked: committed, selection and
+    word deletes can reach text from an earlier word, and an unknown kind is
+    not safe to guess at.  Zhuyin deletes remove reading symbols, not letter
+    rows.  The first composing delete that drops letter rows also keeps the
+    rows just before it for the separate deleted-attempt score.
+    """
+    for delete in deletes:
+        if delete.kind not in ("composing", "zhuyin"):
+            return ReplayedRun(
+                rows=tuple(letters),
+                blocking_delete_kind=delete.kind,
+            )
+    events = [
+        (letter.time_ms, 0, letter.id, letter) for letter in letters
+    ] + [
+        (delete.time_ms, 1, delete.id, delete)
+        for delete in deletes
+        if delete.kind in ("composing", "zhuyin")
+    ]
+    events.sort(key=lambda item: (item[0], item[1], item[2]))
+    rows: list[LogLetter] = []
+    first_delete_rows: tuple[LogLetter, ...] | None = None
+    for _, kind, _, event in events:
+        if kind == 0:
+            rows.append(event)
+        elif event.kind == "composing":
+            drop = min(event.count, len(rows))
+            if drop > 0:
+                if first_delete_rows is None:
+                    first_delete_rows = tuple(rows)
+                del rows[-drop:]
+    return ReplayedRun(
+        rows=tuple(rows),
+        first_delete_rows=first_delete_rows,
+    )
+
+
 def right_words(
     commits: Sequence[LogCommit], undos: Sequence[LogUndo]
 ) -> dict[int, str]:
@@ -770,8 +888,18 @@ def matching_tap_rows(
 def build_cases(
     data: LogData, layout: Layout
 ) -> tuple[list[Case], SkipCounts]:
-    """English commits with taps, matched to their typed words."""
+    """English commits with taps, matched to their typed words.
+
+    Composing deletes in each commit's run are replayed against its letter
+    rows before matching.  A composing delete's count is how much HeliBoard's
+    word composer shrank, which can include unlogged word connectors such as
+    apostrophes and hyphens; when the replayed rows do not match the typed
+    word, the unreplayed rows are tried instead and the word is not counted
+    as recovered.  A run with another text delete is skipped under its own
+    count.
+    """
     assigned, trailing = assign_letters(data.commits, data.letters)
+    assigned_deletes = assign_deletes(data.commits, data.deletes)
     rights = right_words(data.commits, data.undos)
     autocorrections = commit_autocorrections(data.commits, data.autocorrections)
     ordered = sorted(data.commits, key=lambda item: (item.time_ms, item.id))
@@ -780,23 +908,45 @@ def build_cases(
     no_taps = 0
     taps_mismatch = 0
     uncommitted_rows = trailing
+    non_composing_deletes = 0
     for commit in ordered:
         run = assigned[commit.id]
-        tail = matching_tap_rows(run, commit.typed_text)
+        replayed = replay_run(run, assigned_deletes[commit.id])
         if not is_english(commit.language):
             non_english += 1
-            uncommitted_rows += len(run) - (len(tail) if tail is not None else 0)
+            if replayed.blocking_delete_kind is not None:
+                uncommitted_rows += len(run)
+            else:
+                tail = matching_tap_rows(replayed.rows, commit.typed_text)
+                uncommitted_rows += len(replayed.rows) - (
+                    len(tail) if tail is not None else 0
+                )
+            continue
+        if replayed.blocking_delete_kind is not None:
+            non_composing_deletes += 1
+            uncommitted_rows += len(run)
             continue
         typed_letters = typed_tap_letters(commit.typed_text)
         if not typed_letters:
             no_taps += 1
-            uncommitted_rows += len(run)
+            uncommitted_rows += len(replayed.rows)
             continue
+        tail = matching_tap_rows(replayed.rows, commit.typed_text)
+        recovered = replayed.first_delete_rows is not None
+        if tail is None and replayed.first_delete_rows is not None:
+            # A composing delete's count is how much HeliBoard's word composer
+            # shrank, so it can include word connectors such as ' and - that
+            # are not logged as letter rows.  The log can't tell which
+            # characters were deleted, so fall back to the rows without
+            # composing deletes and don't count the word as recovered.
+            replayed = ReplayedRun(rows=tuple(run))
+            tail = matching_tap_rows(replayed.rows, commit.typed_text)
+            recovered = False
         if tail is None:
             taps_mismatch += 1
-            uncommitted_rows += len(run)
+            uncommitted_rows += len(replayed.rows)
             continue
-        uncommitted_rows += len(run) - len(tail)
+        uncommitted_rows += len(replayed.rows) - len(tail)
         taps = map_letters(tail, layout)
         if not taps:
             no_taps += 1
@@ -812,6 +962,13 @@ def build_cases(
         else:
             heliboard_space = None
             picked_from_strip = True
+        deleted_taps: tuple[Tap, ...] = ()
+        deleted_typed_text = ""
+        if recovered and replayed.first_delete_rows is not None:
+            deleted_taps = map_letters(replayed.first_delete_rows, layout)
+            deleted_typed_text = "".join(
+                row.letter for row in replayed.first_delete_rows
+            )
         cases.append(
             Case(
                 commit=commit,
@@ -820,6 +977,9 @@ def build_cases(
                 heliboard_space=heliboard_space,
                 picked_from_strip=picked_from_strip,
                 heliboard_autocorrected=autocorrection is not None,
+                recovered=recovered,
+                deleted_taps=deleted_taps,
+                deleted_typed_text=deleted_typed_text,
             )
         )
     return cases, SkipCounts(
@@ -827,6 +987,7 @@ def build_cases(
         english_no_taps=no_taps,
         taps_mismatch=taps_mismatch,
         uncommitted_letter_rows=uncommitted_rows,
+        non_composing_deletes=non_composing_deletes,
     )
 
 
@@ -1231,6 +1392,24 @@ class AgreementTally:
                     entry.vetoed_wrong += 1
 
 
+@dataclass
+class DeletedAttemptTally:
+    """Scores for the taps just before a recovered word's first composing delete."""
+
+    words: int = 0
+    model_top1: int = 0
+    model_top3: int = 0
+
+    def add(self, case: Case, guesses: Sequence[str]) -> None:
+        self.words += 1
+        right = case.right.lower()
+        top = tuple(guesses[:3])
+        self.model_top1 += int(bool(top) and top[0].lower() == right)
+        self.model_top3 += int(
+            any(word.lower() == right for word in top)
+        )
+
+
 class Tally:
     """Counts split by whether the typed word was already the right word."""
 
@@ -1253,6 +1432,7 @@ class Tally:
         }
         self.known_total = GroupTally()
         self.next_words = NextWordTally()
+        self.deleted_attempts = DeletedAttemptTally()
         self.agreement = AgreementTally() if agreement else None
 
     def add(
@@ -1421,6 +1601,8 @@ class BenchResult:
     tap_temperature: float | None = None
     dictionary_path: Path | None = None
     has_predicted_column: bool = False
+    has_deletes_table: bool = False
+    recovered_words: int = 0
 
 
 def _heliboard_right(case: Case) -> bool:
@@ -1489,6 +1671,7 @@ def run_bench(
     dictionary_words = load_dictionary(dictionary) if dictionary is not None else None
     data = load_log(db_path)
     cases, skipped = build_cases(data, layout)
+    recovered_words = sum(1 for case in cases if case.recovered)
     rights = right_words(data.commits, data.undos)
     next_word_items: list[tuple[LogCommit, str]] = []
     next_word_left_out = 0
@@ -1548,6 +1731,7 @@ def run_bench(
         )
         tally.next_words.left_out = next_word_left_out
         tally.next_words.predicted_commits = next_word_predicted
+        deleted_searches = 0
         try:
             for case in cases:
                 started = time.perf_counter()
@@ -1588,6 +1772,17 @@ def run_bench(
                         )
                         + "\n"
                     )
+                if case.recovered and case.deleted_taps and scorer is not None:
+                    started = time.perf_counter()
+                    raw_deleted_guesses = scorer.guesses(
+                        case.commit.context_before, case.deleted_taps
+                    )
+                    elapsed += time.perf_counter() - started
+                    deleted_guesses = normalize_model_words(
+                        raw_deleted_guesses, case.deleted_typed_text
+                    )
+                    tally.deleted_attempts.add(case, deleted_guesses)
+                    deleted_searches += 1
             for commit, right_word in next_word_items:
                 started = time.perf_counter()
                 if scorer is not None:
@@ -1613,11 +1808,13 @@ def run_bench(
         skipped=skipped,
         heliboard_before=heliboard_before,
         elapsed_seconds=elapsed,
-        searches=len(cases) + len(next_word_items),
+        searches=len(cases) + len(next_word_items) + deleted_searches,
         exact_tap_bonus=bonus,
         tap_temperature=temperature,
         dictionary_path=dictionary,
         has_predicted_column=data.has_predicted_column,
+        has_deletes_table=data.has_deletes_table,
+        recovered_words=recovered_words,
     )
 
 
@@ -1655,15 +1852,22 @@ def format_report(result: BenchResult) -> str:
     tally = result.tally
     skipped = result.skipped
     total_words = tally.total.words
-    lines = [
-        f"English commits with taps: {total_words} "
-        f"({GROUP_RIGHT}: {tally.groups[GROUP_RIGHT].words}, "
-        f"{GROUP_DIFFERS}: {tally.groups[GROUP_DIFFERS].words})",
+    skipped_line = (
         "Skipped: "
         f"{skipped.english_no_taps} English commits with no taps, "
         f"{skipped.taps_mismatch} commits where taps don't match the typed word, "
         f"{skipped.uncommitted_letter_rows} uncommitted letter rows, "
-        f"{skipped.non_english_commits} non-English commits",
+        f"{skipped.non_english_commits} non-English commits"
+    )
+    if result.has_deletes_table:
+        skipped_line += (
+            f", {skipped.non_composing_deletes} commits with a non-composing delete"
+        )
+    lines = [
+        f"English commits with taps: {total_words} "
+        f"({GROUP_RIGHT}: {tally.groups[GROUP_RIGHT].words}, "
+        f"{GROUP_DIFFERS}: {tally.groups[GROUP_DIFFERS].words})",
+        skipped_line,
         "HeliBoard's space counted on "
         f"{tally.total.heliboard_words} of {total_words} words "
         f"({_cutoff_text(result.heliboard_before)}); "
@@ -1673,6 +1877,10 @@ def format_report(result: BenchResult) -> str:
         "HeliBoard-scored words (counted as HeliBoard misses)",
         "",
     ]
+    if result.has_deletes_table:
+        lines.insert(
+            1, f"Recovered from composing deletes: {result.recovered_words}"
+        )
     headers = [
         "Group",
         "Words",
@@ -1729,6 +1937,15 @@ def format_report(result: BenchResult) -> str:
     for row in rows:
         lines.append(format_row(row))
     lines.append("")
+    if result.has_deletes_table:
+        attempts = tally.deleted_attempts
+        lines.append(
+            "Deleted attempts (taps before first composing delete): "
+            f"{attempts.words} words, "
+            f"model top 1 right: {_fraction(attempts.model_top1, attempts.words)}, "
+            f"model top 3 right: {_fraction(attempts.model_top3, attempts.words)}"
+        )
+        lines.append("")
     if tally.agreement is not None:
         agreement = tally.agreement
         agreement_headers = ["Variant", "Words", "Right", "Fixes", "Breaks"]
@@ -2029,11 +2246,31 @@ def format_report(result: BenchResult) -> str:
         "phone feeds up to 32 tokens, so the model's numbers here are a little "
         "pessimistic for that reason."
     )
-    lines.append(
-        "- Backspaced-and-retyped words are skipped rather than reconstructed, "
-        "because the log has no delete rows. Logging backspaces in HeliBoard "
-        "would fix that later."
-    )
+    if result.has_deletes_table:
+        lines.append(
+            "- Letter rows in each commit's run are replayed with composing "
+            "deletes in time order: each delete drops up to that many of the "
+            "last letter rows before matching the typed word, and recovered "
+            "words count as ordinary cases. A composing delete's count is how "
+            "much HeliBoard's word composer shrank, so it can include word "
+            "connectors (such as ' and -) that are not logged as letter rows; "
+            "when the replayed rows do not match the typed word, the rows "
+            "without composing deletes are tried instead and the word is not "
+            "counted as recovered. A run with a committed, selection or word "
+            "delete is still skipped because those can reach text from an "
+            "earlier word. Each recovered word's deleted attempt (the taps "
+            "just before its first composing delete that drops letter rows) is "
+            "scored separately against the right word for model top 1 and top "
+            "3. HeliBoard's space is not scored there because a deleted "
+            "attempt is never committed, so HeliBoard logs no autocorrection "
+            "for it."
+        )
+    else:
+        lines.append(
+            "- Backspaced-and-retyped words are skipped rather than reconstructed, "
+            "because the log has no delete rows. Logging backspaces in HeliBoard "
+            "would fix that later."
+        )
     lines.append(
         "- A break's right word can't be produced when it is over 12 model "
         "pieces, uses a piece the search cannot start or continue with, or "

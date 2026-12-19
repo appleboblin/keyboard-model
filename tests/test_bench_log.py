@@ -59,6 +59,15 @@ CREATE TABLE zhuyin_picks (
 );
 """
 
+DELETES_SCHEMA = """
+CREATE TABLE deletes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    time_ms INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    kind TEXT NOT NULL
+);
+"""
+
 
 def make_log(
     path: Path,
@@ -67,12 +76,16 @@ def make_log(
     letters: list[tuple],
     undos: list[tuple] = (),
     autocorrections: list[tuple] = (),
+    deletes: list[tuple] = (),
     with_predicted: bool = False,
+    with_deletes: bool = False,
 ) -> Path:
     """Write a small synthetic log with HeliBoard's exported schema."""
     db = sqlite3.connect(path)
     try:
         db.executescript(SCHEMA)
+        if with_deletes or deletes:
+            db.executescript(DELETES_SCHEMA)
         if with_predicted:
             db.execute(
                 "ALTER TABLE commits ADD COLUMN predicted TEXT NOT NULL DEFAULT ''"
@@ -145,6 +158,11 @@ def make_log(
                 "INSERT INTO undos (time_ms, corrected_text, restored_text) "
                 "VALUES (?, ?, ?)",
                 (time_ms, corrected, restored),
+            )
+        for time_ms, count, kind in deletes:
+            db.execute(
+                "INSERT INTO deletes (time_ms, count, kind) VALUES (?, ?, ?)",
+                (time_ms, count, kind),
             )
         db.commit()
     finally:
@@ -501,6 +519,193 @@ def test_taps_match_the_typed_word_and_drop_uncommitted_rows(tmp_path):
     assert skipped.non_english_commits == 0
     # 3 extra rows in abcstore + 3 in stpstore + 3 xyz + 6 stpore + 3 trailing.
     assert skipped.uncommitted_letter_rows == 18
+
+
+def test_backspace_and_retype_word_is_recovered_and_deleted_attempt_scored(
+    tmp_path, monkeypatch
+):
+    # Typed "flopr", backspaced the last two letters, retyped "rp" -> "florp".
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[(1_000, "en-US", "florp", "florp", "", ["florp"], -1)],
+        letters=[
+            *word_letters(500, "flopr"),
+            *word_letters(800, "rp"),
+        ],
+        deletes=[(650, 2, "composing")],
+        with_deletes=True,
+    )
+    data = bench_log.load_log(path)
+    assert data.has_deletes_table is True
+    assert [(delete.time_ms, delete.count, delete.kind) for delete in data.deletes] == [
+        (650, 2, "composing")
+    ]
+
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert skipped.taps_mismatch == 0
+    assert skipped.uncommitted_letter_rows == 0
+    assert len(cases) == 1
+    case = cases[0]
+    assert case.recovered is True
+    assert "".join(tap.aim for tap in case.taps) == "florp"
+    assert "".join(tap.aim for tap in case.deleted_taps) == "flopr"
+    assert case.deleted_typed_text == "flopr"
+
+    seen_aims = []
+
+    class FakeScorer:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def guesses(self, context_before, taps):
+            aim = "".join(tap.aim for tap in taps)
+            if not aim:
+                return ["florp"]
+            seen_aims.append(aim)
+            if aim == "flopr":
+                return ["florn", "florp", "flor"]
+            return ["florp", "florn", "flor"]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(bench_log, "ModelScorer", FakeScorer)
+    model = tmp_path / "model-q6_k.gguf"
+    model.write_bytes(b"not loaded")
+    (tmp_path / "letter-embeddings.json").write_text("{}", encoding="utf-8")
+
+    result = bench_log.run_bench(path, model)
+    assert seen_aims == ["florp", "flopr"]
+    assert result.searches == 3  # typed word, deleted attempt, next word
+    assert result.recovered_words == 1
+    assert (result.tally.total.words, result.tally.total.model_top1) == (1, 1)
+    assert result.tally.total.model_top3 == 1
+    attempts = result.tally.deleted_attempts
+    assert (attempts.words, attempts.model_top1, attempts.model_top3) == (1, 0, 1)
+
+    report = bench_log.format_report(result)
+    assert "Recovered from composing deletes: 1" in report
+    deleted_line = next(
+        line for line in report.splitlines() if line.startswith("Deleted attempts")
+    )
+    assert deleted_line.startswith(
+        "Deleted attempts (taps before first composing delete): 1 words, "
+        "model top 1 right: 0/1 (0.0%), model top 3 right: 1/1 (100.0%)"
+    )
+    assert "HeliBoard" not in deleted_line
+    assert "0 commits with a non-composing delete" in report
+    for private in ("florp", "flopr"):
+        assert private not in report
+
+
+def test_composing_delete_of_unlogged_connector_falls_back_to_unreplayed_rows(
+    tmp_path,
+):
+    # Typed "can'", backspaced the apostrophe (a word connector in the
+    # composer but not logged as a letter row), and committed "can". The
+    # composing delete count is 1, which drops the logged "n" on replay.
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[(1_000, "en-US", "can", "can", "", ["can"], -1)],
+        letters=word_letters(500, "can"),
+        deletes=[(550, 1, "composing")],
+        with_deletes=True,
+    )
+    data = bench_log.load_log(path)
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert [case.commit.typed_text for case in cases] == ["can"]
+    assert "".join(tap.aim for tap in cases[0].taps) == "can"
+    assert cases[0].recovered is False
+    assert cases[0].deleted_taps == ()
+    assert skipped.taps_mismatch == 0
+    assert skipped.uncommitted_letter_rows == 0
+
+
+def test_composing_delete_that_drops_no_letter_rows_is_not_recovered(tmp_path):
+    # A swiped word rejected with backspace logs a composing delete with no
+    # letter rows; typing the word on keys afterwards is not a recovery. A
+    # zero-count composing delete after letter rows also drops nothing.
+    path = make_log(
+        tmp_path / "typing_log.db",
+        commits=[
+            (1_000, "en-US", "florp", "florp", "", ["florp"], -1),
+            (3_000, "en-US", "florp", "florp", "", ["florp"], -1),
+        ],
+        letters=[
+            *word_letters(800, "florp"),
+            *word_letters(2_500, "florp"),
+        ],
+        deletes=[(600, 3, "composing"), (2_560, 0, "composing")],
+        with_deletes=True,
+    )
+    data = bench_log.load_log(path)
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert len(cases) == 2
+    for case in cases:
+        assert case.recovered is False
+        assert case.deleted_taps == ()
+    assert skipped.uncommitted_letter_rows == 0
+
+
+def test_log_without_deletes_table_keeps_old_matching_and_report(tmp_path):
+    path = make_log(
+        tmp_path / "old_typing_log.db",
+        commits=[(1_000, "en-US", "florp", "florp", "", ["florp"], -1)],
+        letters=word_letters(500, "florp"),
+    )
+    data = bench_log.load_log(path)
+    assert data.has_deletes_table is False
+    assert data.deletes == ()
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert [case.commit.typed_text for case in cases] == ["florp"]
+    assert cases[0].recovered is False
+    assert cases[0].deleted_taps == ()
+    assert skipped.non_composing_deletes == 0
+    result = bench_log.BenchResult(
+        tally=bench_log.Tally(),
+        skipped=skipped,
+        heliboard_before=None,
+        elapsed_seconds=0.0,
+        searches=0,
+    )
+    report = bench_log.format_report(result)
+    assert "Backspaced-and-retyped words are skipped" in report
+    assert "Recovered from composing deletes" not in report
+    assert "Deleted attempts" not in report
+    skipped_line = next(
+        line for line in report.splitlines() if line.startswith("Skipped:")
+    )
+    assert skipped_line.endswith("0 non-English commits")
+    assert "non-composing delete" not in report
+
+
+@pytest.mark.parametrize("kind", ["committed", "selection", "word"])
+def test_delete_reaching_earlier_text_stays_skipped_under_own_count(tmp_path, kind):
+    path = make_log(
+        tmp_path / "delete.db",
+        commits=[(1_000, "en-US", "florp", "florp", "", ["florp"], -1)],
+        letters=word_letters(500, "florp"),
+        deletes=[(400, 3, kind)],
+        with_deletes=True,
+    )
+    data = bench_log.load_log(path)
+    cases, skipped = bench_log.build_cases(data, LAYOUT)
+    assert cases == []
+    assert skipped.non_composing_deletes == 1
+    assert skipped.taps_mismatch == 0
+    assert skipped.english_no_taps == 0
+    assert skipped.uncommitted_letter_rows == 5
+    result = bench_log.BenchResult(
+        tally=bench_log.Tally(),
+        skipped=skipped,
+        heliboard_before=None,
+        elapsed_seconds=0.0,
+        searches=0,
+        has_deletes_table=True,
+    )
+    report = bench_log.format_report(result)
+    assert "1 commits with a non-composing delete" in report
+    assert "Recovered from composing deletes: 0" in report
 
 
 def test_typed_tap_letters_stops_at_first_non_letter():
